@@ -7,6 +7,7 @@
 //!   * Route Slint callbacks to the right domain module.
 mod agents;
 mod auth_dialogs;
+mod auth_prompt;
 mod aux_windows;
 mod ai;
 mod ai_audit;
@@ -192,7 +193,7 @@ use crate::sftp::{
 };
 use crate::ssh::{
     format_mtime, format_size, push_authorized_keys, spawn_session, test_session_auth,
-    ProcInfo, SessionCommand, SessionEvent, SessionHandle, SystemDetails,
+    GpuSample, ProcInfo, SessionCommand, SessionEvent, SessionHandle, SystemDetails,
 };
 #[cfg(windows)]
 use crate::terminal::c0_letter_key_down;

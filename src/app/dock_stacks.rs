@@ -488,31 +488,7 @@ impl DockStacks {
                 }
                 offset += seg;
             }
-            // Carve this edge's band + stack off the central content rect.
-            let taken = band + thickness;
-            match edge {
-                "left" => {
-                    g.central.x += taken;
-                    g.central.w -= taken;
-                }
-                "right" => {
-                    g.central.w -= taken;
-                }
-                "top" => {
-                    g.central.y += taken;
-                    g.central.h -= taken;
-                }
-                "bottom" => {
-                    g.central.h -= taken;
-                }
-                _ => {}
-            }
         }
-        // Opposite-edge stacks on a tiny dock-area can over-carve the central
-        // rect into negative extents; the UI derives toolbar offsets from it,
-        // so keep the transient geometry at least self-consistent.
-        g.central.w = g.central.w.max(0.0);
-        g.central.h = g.central.h.max(0.0);
         g
     }
 
@@ -535,6 +511,19 @@ impl DockStacks {
             .map(|s| extent(s.kind))
             .fold(0.0, f32::max)
             .clamp(MIN_THICK, cap)
+    }
+}
+
+/// The split ratio for a divider dragged to `pos` (dock-area px along the
+/// edge's split axis), given the span `(start, len)` its stack divides.
+/// Without a known span (no panel rows yet) the whole `fallback_axis` is
+/// used, as before #582.
+pub fn split_ratio_at(pos: f32, span: Option<(f32, f32)>, fallback_axis: f32) -> f32 {
+    let (start, len) = span.filter(|(_, len)| *len > 0.0).unwrap_or((0.0, fallback_axis));
+    if len > 0.0 {
+        ((pos - start) / len).clamp(0.02, 0.98)
+    } else {
+        0.5
     }
 }
 

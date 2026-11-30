@@ -139,6 +139,7 @@ pub(crate) fn open_window(
     let sys_overview_model: Rc<VecModel<SysInfoRow>> = Rc::new(VecModel::default());
     let sys_cpu_info_model: Rc<VecModel<SysInfoRow>> = Rc::new(VecModel::default());
     let sys_gpu_info_model: Rc<VecModel<SysInfoRow>> = Rc::new(VecModel::default());
+    let sys_gpu_live_model: Rc<VecModel<SysInfoRow>> = Rc::new(VecModel::default());
     let sys_cpu_usage_model: Rc<VecModel<SysInfoRow>> = Rc::new(VecModel::default());
     let sys_memory_model: Rc<VecModel<SysInfoRow>> = Rc::new(VecModel::default());
     let sys_swap_model: Rc<VecModel<SysInfoRow>> = Rc::new(VecModel::default());
@@ -150,6 +151,7 @@ pub(crate) fn open_window(
     window.set_sys_overview_rows(ModelRc::from(sys_overview_model.clone()));
     window.set_sys_cpu_info_rows(ModelRc::from(sys_cpu_info_model.clone()));
     window.set_sys_gpu_info_rows(ModelRc::from(sys_gpu_info_model.clone()));
+    window.set_sys_gpu_live_rows(ModelRc::from(sys_gpu_live_model.clone()));
     window.set_sys_cpu_usage_rows(ModelRc::from(sys_cpu_usage_model.clone()));
     window.set_sys_memory_rows(ModelRc::from(sys_memory_model.clone()));
     window.set_sys_swap_rows(ModelRc::from(sys_swap_model.clone()));
@@ -171,12 +173,14 @@ pub(crate) fn open_window(
     // (cascade_origin above was captured before this point, as required.)
     let window_id = registry.register(window.as_weak());
     sys_win.set_custom_titlebar(cfg!(not(target_os = "macos")));
+    sys_win.set_is_mac(cfg!(target_os = "macos"));
     sys_win.set_metrics(ModelRc::from(sys_metrics_model.clone()));
     sys_win.set_nets(ModelRc::from(sys_net_rows_model.clone()));
     sys_win.set_disks(ModelRc::from(sys_disks_model.clone()));
     sys_win.set_overview_rows(ModelRc::from(sys_overview_model.clone()));
     sys_win.set_cpu_info_rows(ModelRc::from(sys_cpu_info_model.clone()));
     sys_win.set_gpu_info_rows(ModelRc::from(sys_gpu_info_model.clone()));
+    sys_win.set_gpu_live_rows(ModelRc::from(sys_gpu_live_model.clone()));
     sys_win.set_cpu_usage_rows(ModelRc::from(sys_cpu_usage_model.clone()));
     sys_win.set_memory_rows(ModelRc::from(sys_memory_model.clone()));
     sys_win.set_swap_rows(ModelRc::from(sys_swap_model.clone()));

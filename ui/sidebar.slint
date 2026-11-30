@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { Sparkline } from "widgets.slint";
+import { Sparkline, Dial } from "widgets.slint";
 
 // One filesystem row for the disk-usage panel.
 export struct DiskInfo {
@@ -13,6 +13,8 @@ export struct DiskInfo {
 component StatRow inherits HorizontalLayout {
     in property <string> label;
     in property <float> percent; // 0.0 .. 1.0
+    // Show "—" instead of a 0% bar when the driver reports no value (GPU [N/A]).
+    in property <bool> percent-na: false;
     in property <string> detail;
     in property <brush> bar-color: Theme.accent;
 
@@ -41,7 +43,7 @@ component StatRow inherits HorizontalLayout {
             x: 0;
             y: 0;
             height: parent.height;
-            width: parent.width * clamp(percent, 0.0, 1.0);
+            width: parent.width * (root.percent-na ? 0.0 : clamp(percent, 0.0, 1.0));
             background: bar-color;
             border-radius: 2px;
             animate width { duration: 500ms; easing: ease-out; }
@@ -49,7 +51,7 @@ component StatRow inherits HorizontalLayout {
 
         Text {
             x: 6px;
-            text: Math.round(percent * 100) + "%";
+            text: root.percent-na ? "—" : Math.round(percent * 100) + "%";
             color: Theme.text-primary;
             font-size: Theme.fs-xs;
             vertical-alignment: center;
@@ -304,6 +306,10 @@ component StatsBlock inherits VerticalLayout {
     in property <float> swap-percent;
     in property <string> mem-detail;
     in property <string> swap-detail;
+    in property <bool> gpu-available;
+    in property <float> gpu-percent;
+    in property <string> gpu-detail;
+    in property <bool> gpu-percent-na;
     callback show-system-info();
     callback show-processes();
     spacing: 6px;
@@ -352,9 +358,50 @@ component StatsBlock inherits VerticalLayout {
                    horizontal-alignment: center; vertical-alignment: center; }
         }
     }
-    StatRow { label: "CPU"; percent: root.cpu-percent; detail: ""; bar-color: Theme.accent; }
-    StatRow { label: @tr("Memory"); percent: root.mem-percent; detail: root.mem-detail; bar-color: Theme.success; }
-    StatRow { label: @tr("Swap"); percent: root.swap-percent; detail: root.swap-detail; bar-color: Theme.warning; }
+    // CPU row: the Signal Room draws load as a ring gauge (its signature
+    // telemetry element) and keeps Memory / Swap as bars; every other skin
+    // keeps the three-bar stack it has always had.
+    if Theme.skin-signal : VerticalLayout {
+        spacing: 1px;
+        // Fixed height: a nested layout otherwise takes a stretch share of the
+        // panel and leaves a hole between the gauge and the memory rows.
+        height: 68px;
+        vertical-stretch: 0;
+        HorizontalLayout {
+            alignment: center;
+            vertical-stretch: 0;
+            Dial {
+                width: 52px;
+                height: 52px;
+                percent: root.cpu-percent;
+                thickness: 5px;
+            }
+        }
+        Text {
+            text: "CPU";
+            color: Theme.text-muted;
+            font-size: 9px * Theme.ui-scale;
+            horizontal-alignment: center;
+        }
+    }
+    if !Theme.skin-signal : StatRow {
+        label: "CPU"; percent: root.cpu-percent; detail: ""; bar-color: Theme.accent;
+    }
+    StatRow {
+        label: @tr("Memory"); percent: root.mem-percent; detail: root.mem-detail;
+        bar-color: Theme.skin-signal ? #79c9a4 : Theme.success;
+    }
+    StatRow {
+        label: @tr("Swap"); percent: root.swap-percent; detail: root.swap-detail;
+        bar-color: Theme.skin-signal ? #c98a5a : Theme.warning;
+    }
+    if root.gpu-available : StatRow {
+        label: "GPU";
+        percent: root.gpu-percent;
+        percent-na: root.gpu-percent-na;
+        detail: root.gpu-detail;
+        bar-color: Theme.accent;
+    }
 }
 
 // Dual network graph (active tab on top, local below).
@@ -453,6 +500,10 @@ export component Sidebar inherits Rectangle {
     in property <float> swap-percent;
     in property <string> mem-detail;
     in property <string> swap-detail;
+    in property <bool> gpu-available;
+    in property <float> gpu-percent;
+    in property <string> gpu-detail;
+    in property <bool> gpu-percent-na;
     in property <string> net-top-up;
     in property <string> net-top-down;
     in property <[float]> net-top-history;
@@ -551,6 +602,7 @@ export component Sidebar inherits Rectangle {
                 proc-available: root.proc-available;
                 cpu-percent: root.cpu-percent; mem-percent: root.mem-percent; swap-percent: root.swap-percent;
                 mem-detail: root.mem-detail; swap-detail: root.swap-detail;
+                gpu-available: root.gpu-available; gpu-percent: root.gpu-percent; gpu-detail: root.gpu-detail; gpu-percent-na: root.gpu-percent-na;
                 show-system-info() => { root.show-system-info(); }
                 show-processes() => { root.show-processes(); }
             }
@@ -608,6 +660,7 @@ export component Sidebar inherits Rectangle {
                     proc-available: root.proc-available;
                     cpu-percent: root.cpu-percent; mem-percent: root.mem-percent; swap-percent: root.swap-percent;
                     mem-detail: root.mem-detail; swap-detail: root.swap-detail;
+                    gpu-available: root.gpu-available; gpu-percent: root.gpu-percent; gpu-detail: root.gpu-detail; gpu-percent-na: root.gpu-percent-na;
                     show-system-info() => { root.show-system-info(); }
                     show-processes() => { root.show-processes(); }
                 }

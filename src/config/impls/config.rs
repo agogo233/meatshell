@@ -9,6 +9,12 @@
 //! which is also where every pre-0.4.15 version stored its data — so existing
 //! installs keep working untouched. See [`data_dir`].
 //!
+//! A macOS `.app` bundle is never treated as portable (#587): writing into
+//! `Contents/MacOS/` breaks the bundle's code signature (`ipc.sock` is a
+//! resource type the seal rejects) and every upgrade replaces the bundle, so
+//! data there would be lost. A bundled build always uses
+//! `~/Library/Application Support/dev.meatshell.meatshell`.
+//!
 //! ## Password encryption
 //!
 //! Passwords are **not** stored in plaintext.  On first launch a random
@@ -91,12 +97,10 @@ pub fn log_dir() -> PathBuf {
         return log;
     }
     // Portable: <exe_dir>/log, sibling of the portable config/ folder.
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            let log = parent.join("log");
-            if fs::create_dir_all(&log).is_ok() && dir_is_writable(&log) {
-                return log;
-            }
+    if let Some(parent) = portable_base_dir() {
+        let log = parent.join("log");
+        if fs::create_dir_all(&log).is_ok() && dir_is_writable(&log) {
+            return log;
         }
     }
     // Resolve independently from portable configuration storage.
@@ -127,8 +131,156 @@ fn legacy_data_dir() -> Option<PathBuf> {
 
 /// Portable location: a `config/` folder beside the executable.
 fn portable_data_dir() -> Option<PathBuf> {
+    Some(portable_base_dir()?.join("config"))
+}
+
+/// The folder a portable install keeps `config/` and `log/` in: the
+/// executable's own folder, except inside a macOS `.app` bundle, which must
+/// stay read-only (#587).
+fn portable_base_dir() -> Option<PathBuf> {
+    let exe = installed_exe()?;
+    if app_bundle_of(&exe).is_some() {
+        return None;
+    }
+    Some(exe.parent()?.to_path_buf())
+}
+
+/// The executable's real location, with symlinks resolved (#588). Started
+/// through a link such as `/usr/local/bin/meatshell` (a common way to put
+/// `meatshell mcp serve` on PATH), `current_exe` can report the link itself;
+/// every path derived from it would then point at a second, stale profile
+/// beside the link instead of the installation's own one.
+fn installed_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    Some(exe.parent()?.join("config"))
+    Some(resolve_exe_link(&exe).unwrap_or(exe))
+}
+
+#[cfg(not(windows))]
+fn resolve_exe_link(exe: &Path) -> Option<PathBuf> {
+    exe.canonicalize().ok()
+}
+
+/// Windows canonical paths come back in `\\?\` form; keep the plain
+/// drive-letter form the rest of the app prints and compares. Anything else
+/// (a UNC share) keeps the path as launched.
+#[cfg(windows)]
+fn resolve_exe_link(exe: &Path) -> Option<PathBuf> {
+    let real = exe.canonicalize().ok()?;
+    let plain = real.to_str()?.strip_prefix(r"\\?\")?;
+    let bytes = plain.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return None;
+    }
+    Some(PathBuf::from(plain))
+}
+
+/// The data dir when it was chosen implicitly (no `--data-dir`,
+/// `MEATSHELL_DATA_DIR` or sidecar). Automation reports it so an MCP client
+/// can tell which profile it is reading (#588); an explicitly selected
+/// profile, which the HTTP transport always uses, is not echoed back.
+pub fn implicit_data_dir() -> Option<PathBuf> {
+    PINNED_DATA_DIR.get().is_none().then(data_dir)
+}
+
+/// The `.app` bundle an executable at `<bundle>.app/Contents/MacOS/<exe>`
+/// belongs to.
+fn app_bundle_of(exe: &Path) -> Option<&Path> {
+    exe.parent()
+        .filter(|dir| dir.file_name().is_some_and(|n| n == "MacOS"))
+        .and_then(Path::parent)
+        .filter(|dir| dir.file_name().is_some_and(|n| n == "Contents"))
+        .and_then(Path::parent)
+        .filter(|dir| dir.extension().is_some_and(|ext| ext == "app"))
+}
+
+/// True when `path` is inside some `<name>.app/Contents/` tree.
+fn is_inside_app_bundle(path: &Path) -> bool {
+    path.ancestors().any(|dir| {
+        dir.extension().is_some_and(|ext| ext == "app") && path.starts_with(dir.join("Contents"))
+    })
+}
+
+/// Builds before #587 kept their data in `<bundle>.app/Contents/MacOS/config`.
+/// If that folder still exists, carry its data over to the per-user dir: the
+/// whole profile when the per-user dir has no `sessions.json` yet, and any
+/// `known_hosts` entries it lacks (the old mirror only copied `known_hosts`
+/// when sessions were saved). The bundle copy is left in place, untouched.
+fn migrate_from_app_bundle(bundle_config: &Path, user_dir: &Path) {
+    if !bundle_config.is_dir() || bundle_config == user_dir {
+        return;
+    }
+    let _ = fs::create_dir_all(user_dir);
+    restore_user_backup_if_needed(user_dir, bundle_config);
+    merge_known_hosts(&bundle_config.join("known_hosts"), &user_dir.join("known_hosts"));
+}
+
+/// Append to `dst` every line of `src` it does not already contain.
+fn merge_known_hosts(src: &Path, dst: &Path) {
+    let Ok(incoming) = fs::read_to_string(src) else {
+        return;
+    };
+    let existing = fs::read_to_string(dst).unwrap_or_default();
+    let known: std::collections::HashSet<&str> = existing.lines().map(str::trim).collect();
+    let missing: Vec<&str> = incoming
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !known.contains(line.trim()))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let mut merged = existing;
+    if !merged.is_empty() && !merged.ends_with('\n') {
+        merged.push('\n');
+    }
+    for line in &missing {
+        merged.push_str(line);
+        merged.push('\n');
+    }
+    match fs::write(dst, merged) {
+        Ok(()) => tracing::info!(
+            "merged {} known_hosts entries from {}",
+            missing.len(),
+            src.display()
+        ),
+        Err(e) => tracing::warn!("failed to merge {} into {}: {e}", src.display(), dst.display()),
+    }
+}
+
+/// Startup diagnostics for a data dir that cannot work well (#587).
+fn warn_if_unsuitable(dir: &Path) {
+    if is_inside_app_bundle(dir) {
+        tracing::warn!(
+            "data dir {} is inside an .app bundle: writing there breaks code signing and an upgrade replaces it",
+            dir.display()
+        );
+    } else if !dir_is_writable(dir) {
+        tracing::warn!("data dir {} is not writable; settings and sessions cannot be saved", dir.display());
+    } else if PINNED_DATA_DIR.get().is_none() && is_on_search_path(dir) {
+        tracing::warn!(
+            "data dir {} sits in a folder on PATH: package managers may clean it up, and an app installed elsewhere keeps a separate profile",
+            dir.display()
+        );
+    }
+}
+
+/// True when the folder holding `dir` (the portable install folder) is one of
+/// the `PATH` entries, like `/usr/local/bin` (#588).
+fn is_on_search_path(dir: &Path) -> bool {
+    let Some(parent) = dir.parent() else {
+        return false;
+    };
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    path_list_contains(&path, parent)
+}
+
+fn path_list_contains(path_var: &std::ffi::OsStr, folder: &Path) -> bool {
+    let same = |a: &Path, b: &Path| {
+        a == b
+            || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+    };
+    std::env::split_paths(path_var).any(|entry| !entry.as_os_str().is_empty() && same(&entry, folder))
 }
 
 /// True only if we can actually create and write a file in `dir` — Program Files
@@ -146,10 +298,24 @@ fn dir_is_writable(dir: &Path) -> bool {
 }
 
 fn resolve_data_dir() -> PathBuf {
+    let dir = resolve_data_dir_inner();
+    warn_if_unsuitable(&dir);
+    dir
+}
+
+fn resolve_data_dir_inner() -> PathBuf {
     if let Some(dir) = PINNED_DATA_DIR.get() {
         return dir.clone();
     }
     let legacy = legacy_data_dir();
+
+    // A bundled macOS build skips the portable dir entirely (see
+    // `portable_base_dir`); pick up what an older build left in the bundle.
+    if let (Some(exe), Some(user_dir)) = (installed_exe(), legacy.as_ref()) {
+        if let Some(exe_dir) = app_bundle_of(&exe).and(exe.parent()) {
+            migrate_from_app_bundle(&exe_dir.join("config"), user_dir);
+        }
+    }
 
     if let Some(portable) = portable_data_dir() {
         // Already a portable install → keep using it (nothing to migrate).
@@ -4820,6 +4986,154 @@ mod log_path_tests {
     }
 }
 
+#[cfg(test)]
+mod exe_link_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ms-link-{tag}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_executable_resolves_to_its_installation() {
+        let install = temp_dir("install");
+        let bin = temp_dir("bin");
+        let exe = install.join("meatshell");
+        fs::write(&exe, b"").unwrap();
+        let link = bin.join("meatshell");
+        std::os::unix::fs::symlink(&exe, &link).unwrap();
+
+        let real = resolve_exe_link(&link).unwrap();
+        assert_eq!(real, exe.canonicalize().unwrap());
+        assert_eq!(real.parent().unwrap().join("config"), install.canonicalize().unwrap().join("config"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_resolution_keeps_the_plain_drive_form() {
+        let dir = temp_dir("plain");
+        let exe = dir.join("meatshell.exe");
+        fs::write(&exe, b"").unwrap();
+        let real = resolve_exe_link(&exe).unwrap();
+        assert!(!real.to_string_lossy().starts_with(r"\\?\"), "{}", real.display());
+        assert!(real.ends_with("meatshell.exe"));
+    }
+
+    #[test]
+    fn a_missing_executable_is_not_resolved() {
+        assert!(resolve_exe_link(&temp_dir("gone").join("no-such-exe")).is_none());
+    }
+
+    #[test]
+    fn detects_a_profile_folder_on_path() {
+        let bin = temp_dir("onpath");
+        let other = temp_dir("offpath");
+        let path = std::env::join_paths([other.clone(), bin.clone()]).unwrap();
+        assert!(path_list_contains(&path, &bin));
+        let only_other = std::env::join_paths([other.clone()]).unwrap();
+        assert!(!path_list_contains(&only_other, &bin));
+        assert!(!path_list_contains(std::ffi::OsStr::new(""), &bin));
+    }
+}
+
+#[cfg(test)]
+mod app_bundle_tests {
+    use super::*;
+
+    #[test]
+    fn recognises_the_executable_of_a_macos_bundle() {
+        let exe = Path::new("/Applications/meatshell.app/Contents/MacOS/meatshell");
+        assert_eq!(app_bundle_of(exe), Some(Path::new("/Applications/meatshell.app")));
+    }
+
+    #[test]
+    fn plain_and_lookalike_folders_are_not_bundles() {
+        for exe in [
+            "/opt/meatshell/meatshell",
+            "/Users/me/meatshell/MacOS/meatshell",
+            "/Users/me/Contents/MacOS/meatshell",
+            "/Users/me/meatshell.app/meatshell",
+            "/Users/me/meatshell.app/Contents/meatshell",
+        ] {
+            assert_eq!(app_bundle_of(Path::new(exe)), None, "{exe}");
+        }
+    }
+
+    #[test]
+    fn detects_paths_inside_a_bundle() {
+        assert!(is_inside_app_bundle(Path::new("/Applications/meatshell.app/Contents/MacOS/config")));
+        assert!(!is_inside_app_bundle(Path::new(
+            "/Users/me/Library/Application Support/dev.meatshell.meatshell"
+        )));
+        assert!(!is_inside_app_bundle(Path::new("/Users/me/notes.app.d/config")));
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ms-bundle-{tag}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_profile(dir: &Path, session: &str) {
+        let cfg = ConfigFile {
+            sessions: vec![Session {
+                name: session.into(),
+                host: "192.168.100.2".into(),
+                port: 22,
+                user: "root".into(),
+                ..Session::new_empty()
+            }],
+            ..ConfigFile::default()
+        };
+        fs::write(dir.join("sessions.json"), serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+        fs::write(dir.join("secret.key"), [7u8; 32]).unwrap();
+    }
+
+    #[test]
+    fn moves_a_bundle_profile_into_an_empty_user_dir() {
+        let bundle = temp_dir("src");
+        let user = temp_dir("dst").join("dev.meatshell.meatshell");
+        write_profile(&bundle, "from bundle");
+        fs::write(bundle.join("known_hosts"), "a ssh-ed25519 AAA\n").unwrap();
+
+        migrate_from_app_bundle(&bundle, &user);
+
+        assert!(sessions_file_has_connections(&user.join("sessions.json")));
+        assert_eq!(fs::read(user.join("secret.key")).unwrap(), [7u8; 32]);
+        assert_eq!(fs::read_to_string(user.join("known_hosts")).unwrap(), "a ssh-ed25519 AAA\n");
+        assert!(bundle.join("sessions.json").exists(), "the bundle copy is left alone");
+    }
+
+    #[test]
+    fn keeps_existing_user_sessions_and_merges_missing_known_hosts() {
+        let bundle = temp_dir("src");
+        let user = temp_dir("dst");
+        write_profile(&bundle, "from bundle");
+        write_profile(&user, "already here");
+        fs::write(user.join("known_hosts"), "a ssh-ed25519 AAA").unwrap();
+        fs::write(bundle.join("known_hosts"), "a ssh-ed25519 AAA\nb ssh-ed25519 BBB\n\n").unwrap();
+
+        migrate_from_app_bundle(&bundle, &user);
+
+        let raw = fs::read_to_string(user.join("sessions.json")).unwrap();
+        assert!(raw.contains("already here") && !raw.contains("from bundle"));
+        assert_eq!(
+            fs::read_to_string(user.join("known_hosts")).unwrap(),
+            "a ssh-ed25519 AAA\nb ssh-ed25519 BBB\n"
+        );
+    }
+
+    #[test]
+    fn a_missing_bundle_config_changes_nothing() {
+        let user = temp_dir("dst").join("profile");
+        migrate_from_app_bundle(&user.with_file_name("no-such-config"), &user);
+        assert!(!user.exists());
+    }
+}
+
 
 /// Explicit profile selection must happen before logging resolves its paths.
 /// CLI overrides the environment, then a managed installation's sidecar.
@@ -4836,7 +5150,8 @@ pub fn configure_profile(args: &mut Vec<String>) -> Result<()> {
         selected = std::env::var_os("MEATSHELL_DATA_DIR").map(PathBuf::from);
     }
     if selected.is_none() {
-        let exe = std::env::current_exe()?;
+        // Beside the real installation, not beside a symlink to it (#588).
+        let exe = installed_exe().context("cannot locate the executable")?;
         let marker = exe.parent().context("executable has no parent")?.join("data-dir.txt");
         match fs::read_to_string(&marker) {
             Ok(path) => selected = Some(PathBuf::from(path.trim())),
