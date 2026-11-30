@@ -488,7 +488,31 @@ impl DockStacks {
                 }
                 offset += seg;
             }
+            // Carve this edge's band + stack off the central content rect.
+            let taken = band + thickness;
+            match edge {
+                "left" => {
+                    g.central.x += taken;
+                    g.central.w -= taken;
+                }
+                "right" => {
+                    g.central.w -= taken;
+                }
+                "top" => {
+                    g.central.y += taken;
+                    g.central.h -= taken;
+                }
+                "bottom" => {
+                    g.central.h -= taken;
+                }
+                _ => {}
+            }
         }
+        // Opposite-edge stacks on a tiny dock-area can over-carve the central
+        // rect into negative extents; the UI derives toolbar offsets from it,
+        // so keep the transient geometry at least self-consistent.
+        g.central.w = g.central.w.max(0.0);
+        g.central.h = g.central.h.max(0.0);
         g
     }
 
