@@ -473,11 +473,6 @@ fn move_jump_row(rows: &mut Vec<JumpHop>, from: i32, to: i32) {
     }
 }
 
-/// Parse the batch-import textarea (#150). Each non-empty, non-`#` line is
-/// `host|port|user|password|name`; trailing fields are optional (port → 22,
-/// user → root, password → none, name → user@host). A leading header row such as
-/// `host|port|username|password|name` is skipped. Dedup happens at the call site.
-
 #[cfg(test)]
 #[path = "../tests/app/welcome_sidebar/mod.rs"]
 mod welcome_sidebar_tests;

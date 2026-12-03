@@ -744,6 +744,36 @@ pub(super) fn conn_ip(host: &str) -> String {
     host.rsplit('@').next().unwrap_or(host).trim().to_string()
 }
 
+/// Build the per-kind action-link enable flags from config. The master switch
+/// collapses to all-false (so `scan_action_links` short-circuits) when the
+/// feature is off or the platform is excluded.
+pub(crate) fn action_link_flags(store: &ConfigStore) -> crate::terminal::ActionLinkFlags {
+    if !store.action_links_enabled() {
+        return crate::terminal::ActionLinkFlags::default();
+    }
+    crate::terminal::ActionLinkFlags {
+        ipv4: store.action_links_ipv4(),
+        host_port: store.action_links_host_port(),
+        url: store.action_links_url(),
+    }
+}
+
+pub(crate) fn set_terminal_row(win: &AppWindow, tab_id: &str, mutator: impl Fn(&mut TerminalState)) {
+    let terminals = win.get_terminals();
+    let Some(model) = terminals.as_any().downcast_ref::<VecModel<TerminalState>>() else {
+        return;
+    };
+    for i in 0..model.row_count() {
+        if let Some(mut row) = model.row_data(i) {
+            if row.id.as_str() == tab_id {
+                mutator(&mut row);
+                model.set_row_data(i, row);
+                break;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod span_model_tests {
     use super::{plan_span_slots, sync_span_model};
@@ -819,33 +849,5 @@ mod span_model_tests {
         let mut rows: Vec<i32> = slots.iter().map(|s| s.row).collect();
         rows.sort();
         assert_eq!(rows, vec![0, 1, 2]);
-    }
-}
-/// Build the per-kind action-link enable flags from config. The master switch
-/// collapses to all-false (so `scan_action_links` short-circuits) when the
-/// feature is off or the platform is excluded.
-pub(crate) fn action_link_flags(store: &ConfigStore) -> crate::terminal::ActionLinkFlags {
-    if !store.action_links_enabled() {
-        return crate::terminal::ActionLinkFlags::default();
-    }
-    crate::terminal::ActionLinkFlags {
-        ipv4: store.action_links_ipv4(),
-        host_port: store.action_links_host_port(),
-        url: store.action_links_url(),
-    }
-}
-pub(crate) fn set_terminal_row(win: &AppWindow, tab_id: &str, mutator: impl Fn(&mut TerminalState)) {
-    let terminals = win.get_terminals();
-    let Some(model) = terminals.as_any().downcast_ref::<VecModel<TerminalState>>() else {
-        return;
-    };
-    for i in 0..model.row_count() {
-        if let Some(mut row) = model.row_data(i) {
-            if row.id.as_str() == tab_id {
-                mutator(&mut row);
-                model.set_row_data(i, row);
-                break;
-            }
-        }
     }
 }

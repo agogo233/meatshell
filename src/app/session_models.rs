@@ -51,6 +51,10 @@ pub(super) fn normalized_sftp_mode(mode: &str, command: &str) -> String {
     }
 }
 
+/// Parse the batch-import textarea (#150). Each non-empty, non-`#` line is
+/// `host|port|user|password|name`; trailing fields are optional (port → 22,
+/// user → root, password → none, name → user@host). A leading header row such as
+/// `host|port|username|password|name` is skipped. Dedup happens at the call site.
 pub(super) fn parse_batch_import(text: &str) -> Vec<Session> {
     let mut out = Vec::new();
     for raw in text.lines() {

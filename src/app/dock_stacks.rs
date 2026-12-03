@@ -538,19 +538,6 @@ impl DockStacks {
     }
 }
 
-/// The split ratio for a divider dragged to `pos` (dock-area px along the
-/// edge's split axis), given the span `(start, len)` its stack divides.
-/// Without a known span (no panel rows yet) the whole `fallback_axis` is
-/// used, as before #582.
-pub fn split_ratio_at(pos: f32, span: Option<(f32, f32)>, fallback_axis: f32) -> f32 {
-    let (start, len) = span.filter(|(_, len)| *len > 0.0).unwrap_or((0.0, fallback_axis));
-    if len > 0.0 {
-        ((pos - start) / len).clamp(0.02, 0.98)
-    } else {
-        0.5
-    }
-}
-
 fn rebalance(t: &mut [DockSlotInfo]) {
     if t.is_empty() {
         return;
