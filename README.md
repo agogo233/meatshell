@@ -7,6 +7,16 @@
 （资源监控侧栏、会话管理、多标签页终端）的同时，把内存占用从 400 MB+ 的
 JVM 压到几十 MB 原生级别。
 
+## 本 fork 独有功能
+
+- **AI 聊天面板。** 停靠式面板直连任意 OpenAI 兼容 `POST {base_url}/chat/completions`
+  端点，SSE 流式输出；发送前自动脱敏终端选区里的明显凭据（界面同步显示脱敏后
+  文本），API key 经配置库加密落盘（同 WebDAV 密码），对话历史仅存于 UI 模型、
+  从不写盘，消息内容不进日志。
+- **AI 分级工具权限。** agent 模式下可让 AI 调用 gated SSH/SFTP 工具；
+  `confirm_each` / `smart` / `auto` 三档执行策略 + 低 / 中 / 高 / 严重风险分级，
+  对话内记忆，调用明细写入 `ai_audit.json` 审计日志。
+
 ## 截图
 
 <p align="center">

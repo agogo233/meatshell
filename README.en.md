@@ -8,6 +8,19 @@ FinalShell's core experience (resource-monitor sidebar, session management,
 tabbed terminals) while cutting memory use from the 400 MB+ of a JVM app down to
 the tens-of-MB range of a native binary.
 
+## Fork-specific features
+
+- **AI chat panel.** A dockable panel talks to any OpenAI-compatible
+  `POST {base_url}/chat/completions` endpoint with SSE streaming; it redacts
+  obvious credentials from terminal selections before sending (the UI shows the
+  redacted text), persists the API key encrypted at rest like the WebDAV
+  password, keeps conversation history only in the UI model (never on disk),
+  and never logs message content.
+- **Tiered tool permissions for AI.** In agent mode the AI can call gated
+  SSH/SFTP tools; `confirm_each` / `smart` / `auto` execution policies plus
+  low / medium / high / critical risk tiers, per-conversation memory, and an
+  `ai_audit.json` audit trail.
+
 ## Screenshots
 
 <p align="center">
