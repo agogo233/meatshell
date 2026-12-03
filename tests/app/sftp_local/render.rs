@@ -499,6 +499,29 @@ fn os_drop_hit_test_matches_the_visible_split() {
 }
 
 #[test]
+fn terminal_fullscreen_still_routes_drops_to_the_visible_local_pane() {
+    // Terminal fullscreen (#495) hides window chrome, but the dock engine only
+    // empties its stacks in zen mode — the docked panels stay on screen, so a
+    // drop on the split view's local half must keep routing there. It used to
+    // return None and silently send every drop to the remote upload instead.
+    std::thread::spawn(|| {
+        let (ui, _window) = build_ui(true, 900.0, 260.0, 1400, 800, "right");
+        ui.set_term_fullscreen(true);
+        let (_tab, rect) = active_sftp_local_pane_rect(&ui)
+            .expect("fullscreen keeps the split view's local half routable");
+        assert!(rect.w > 50.0 && rect.h > 50.0);
+
+        // Zen mode is the one state that hides every docked panel; there the
+        // rect is gone and the drop falls through to the remote upload.
+        ui.set_term_fullscreen(false);
+        ui.set_zen_mode(true);
+        assert!(active_sftp_local_pane_rect(&ui).is_none());
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
 fn remote_filter_narrows_the_right_listing() {
     // The remote filter box writes through `sftp-set-filter` into the tab; the
     // full listing stays in `sftp-all-entries`, so clearing the text restores

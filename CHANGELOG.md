@@ -82,6 +82,8 @@ All notable changes are documented here. 本文件记录所有重要变更。
 
 - **修复 alt+tab 切走再切回后终端不响应滚轮和点击。** 按住鼠标键时切换窗口，Windows 会直接断开鼠标捕获而不发送松开事件，winit 只重置捕获计数、不补发 Released，于是 Slint 的鼠标 grab 一直挂在按下时的元素上：之后的滚轮和点击都被路由给它、不再做命中测试，终端对两者都不再响应。现在窗口失焦时会派发 `PointerExited` 清掉 grab 和 hover 状态，鼠标移回来即恢复。
 - **Fix the terminal ignoring the wheel and clicks after alt+tab.** Switching windows while a mouse button is held makes Windows break the mouse capture without sending a release, and winit only resets its capture count instead of synthesizing the Released event, so Slint's mouse grab stays on the element that was pressed: later wheel and click events are routed to it without hit-testing, and the terminal stops reacting to both. Losing window focus now dispatches `PointerExited`, clearing the grab and hover state; the next mouse move restores them.
+- **修复终端全屏时把文件拖到 SFTP 本机半区被误传到远端。** 终端全屏（Alt+Enter）只隐藏标题栏、工具栏等窗口镶边，停靠的 SFTP 分栏面板仍显示在屏幕上；但文件拖放路由误以为面板已隐藏，把落在可见本机半区上的文件全部当成远端上传。现在拖放路由跟随面板的真实可见性：全屏时分栏照常接收本机半区的拖入，只有禅模式（面板真正隐藏）才回落到远端上传。
+- **Fix files dropped on the visible SFTP local half in terminal fullscreen being uploaded to the remote.** Terminal fullscreen (Alt+Enter) only hides window chrome — the docked SFTP split panel stays on screen — yet the file-drop routing treated the panels as hidden and sent every drop on the visible local half to the remote upload. The routing now follows the panels' actual visibility: fullscreen keeps the split view accepting drops on its local half, and only zen mode (where the panels really disappear) falls back to the remote upload.
 
 ## [0.8.5] - 2026-11-25
 

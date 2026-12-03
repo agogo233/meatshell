@@ -165,10 +165,12 @@ pub(crate) fn contains_logical(rect: LogicalRect, x: f32, y: f32) -> bool {
     x >= rect.x && x <= rect.x + rect.w && y >= rect.y && y <= rect.y + rect.h
 }
 
-/// Zen mode and terminal fullscreen (#495) both hide every docked panel and
-/// the terminal status strip — mirrors `hide-panels` in app.slint.
+/// Zen mode hides every docked panel — `refresh_dock_inner` empties the
+/// stacks, mirroring the zen arm of `hide-panels` in app.slint. Terminal
+/// fullscreen (#495) only hides window chrome (titlebar, toolbar, status
+/// strip); the docked panels stay visible, so drops keep routing to them.
 pub(super) fn panels_hidden(win: &AppWindow) -> bool {
-    win.get_zen_mode() || win.get_term_fullscreen()
+    win.get_zen_mode()
 }
 
 pub(crate) fn app_content_area(win: &AppWindow) -> LogicalRect {
