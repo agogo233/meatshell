@@ -506,7 +506,6 @@ mod text_editor_tests;
 #[path = "../tests/app/modal_layers.rs"]
 mod modal_layers_tests;
 
-#[cfg(test)]
 mod jump_route_tests {
     use super::*;
 
@@ -609,3 +608,7 @@ mod jump_route_tests {
         assert_eq!(session.private_key_inline.as_str(), "replacement-key");
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/app/window_focus/mod.rs"]
+mod window_focus_tests;
