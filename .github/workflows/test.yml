@@ -43,7 +43,10 @@ concurrency:
 jobs:
   unit-tests:
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    # 60 min: the v0.8.6 IronRDP client pulls aws-lc-sys, whose cmake C build
+    # alone takes 10-20 min on the 2-core runner, on top of the cold Slint
+    # build; the 30-min cap killed the first post-merge run.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
