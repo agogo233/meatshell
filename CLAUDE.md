@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## 项目概览
 
 MeatShell 是 Rust + Slint 实现的 FinalShell 风格 SSH/终端客户端，单二进制承载三种入口：
-桌面 GUI、CLI 自动化、MCP 服务。MSRV 为 Rust 1.88（见 `Cargo.toml` 的 `rust-version`）。
+桌面 GUI、CLI 自动化、MCP 服务。MSRV 为 Rust 1.94（IronRDP 的下限，见 `Cargo.toml` 的 `rust-version`）。
 
 ## 常用命令
 
