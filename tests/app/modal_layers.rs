@@ -397,8 +397,9 @@ fn saved_secret_reveal_flows_through_the_real_app_window() {
             Default::default(),
             Default::default(),
             Default::default(),
-            // `editor` (Weak<EditorWindow>) was missing before this merge; the
-            // slot doubles as the default for it. `rdp` follows below.
+            // Trailing slots: bundle_mailbox, editor (Weak<EditorWindow> —
+            // its default was missing before this merge) and rdp.
+            Default::default(),
             Default::default(),
             Default::default(),
         );
