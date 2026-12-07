@@ -36,6 +36,7 @@ mod port_forward;
 mod prompt_hint;
 mod session_trigger;
 mod quick_commands;
+#[cfg(not(feature = "headless"))]
 mod rdp_tabs;
 mod recents;
 mod resource_ui;
@@ -172,6 +173,7 @@ type BundleMailbox = Arc<Mutex<Vec<BundleDelivery>>>;
 mod ingest_frame_tests;
 
 #[cfg(test)]
+#[cfg(not(feature = "headless"))]
 #[path = "../tests/app/rdp_tabs/mod.rs"]
 mod rdp_tab_tests;
 

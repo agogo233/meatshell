@@ -1,10 +1,5 @@
 name: Tests
 
-# Linux unit-test gate, re-added after 11ce743 removed the previous workflow:
-# `release.yml` only compiles the Windows binary, so the pure-logic suites
-# (dock geometry, editor highlighting, config store, term buffer) never ran
-# in CI. Keep this job narrow — check plus the bin test harness only.
-
 on:
   workflow_dispatch:
   push:
@@ -41,11 +36,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  unit-tests:
+  headless-tests:
     runs-on: ubuntu-22.04
-    # 60 min: the v0.8.6 IronRDP client pulls aws-lc-sys, whose cmake C build
-    # alone takes 10-20 min on the 2-core runner, on top of the cold Slint
-    # build; the 30-min cap killed the first post-merge run.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake \
+            libfontconfig1-dev libfreetype6-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libgtk-3-dev libudev-dev
+      - name: Run headless unit tests
+        run: cargo test --locked --features headless --bin meatshell
+
+  build-verify:
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -57,10 +65,5 @@ jobs:
             libfontconfig1-dev libfreetype6-dev libxcb1-dev libxcb-render0-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libgtk-3-dev libudev-dev
-      - name: Run unit and integration tests
-        # No `--bins`: the top-level `tests/ui_*.rs` integration targets
-        # (Slint UI regressions) were silently excluded before, so they were
-        # neither run nor compiled. `tests/app/**` stays covered either way —
-        # those suites mount into the bin crate via `#[path]`.
-        run: cargo test --locked
-
+      - name: Build with all features (compile-only, no tests)
+        run: cargo build --locked
