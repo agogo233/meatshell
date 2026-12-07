@@ -300,6 +300,15 @@ msgstr "Group name"
 msgid "Move to"
 msgstr "Move to"
 
+msgid "Color"
+msgstr "Color"
+
+msgid "No color"
+msgstr "No color"
+
+msgid "New subgroup"
+msgstr "New subgroup"
+
 msgid "Status"
 msgstr "Status"
 
@@ -1126,3 +1135,24 @@ msgstr "Select all"
 
 msgid "Clear selection"
 msgstr "Clear selection"
+
+msgid "Reconnect"
+msgstr "Reconnect"
+
+msgid "Disconnect"
+msgstr "Disconnect"
+
+msgid "The desktop opens in the system remote desktop window; closing this tab ends the session."
+msgstr "The desktop opens in the system remote desktop window; closing this tab ends the session."
+
+msgid "Remote session"
+msgstr "Remote session"
+
+msgid "Resolution"
+msgstr "Resolution"
+
+msgid "Frame rate"
+msgstr "Frame rate"
+
+msgid "Session traffic"
+msgstr "Session traffic"

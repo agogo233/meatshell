@@ -32,6 +32,7 @@ import { ProcWindow, ProcRow } from "proc_window.slint";
 import { SystemInfoWindow, SysInfoRow, SysMetricRow, SysNetRow } from "system_info_window.slint";
 import { EditorWindow } from "editor_window.slint";
 import { EditorPane, EditorFindResult, EditorDoc } from "editor_pane.slint";
+import { RdpView, RdpTabState } from "rdp_view.slint";
 import { InterfacePanel, OutputRuleItem, WslProfileInfo, CustomAgentInfo, CustomShellInfo, CredentialInfo, ColorThemeItem, TermSchemeItem, SettingsHit } from "interface_panel.slint";
 // Re-export so `slint::include_modules!` generates the detached Rust window types.
 export { ProcWindow, SystemInfoWindow, EditorWindow }
@@ -574,6 +575,12 @@ export component AppWindow inherits Window {
     in property <bool> net-show-selector;   // only on a live session tab
     in property <[DiskInfo]> disks;         // active tab's filesystem usage
     in property <string> app-version;       // from Rust: env!("CARGO_PKG_VERSION")
+    // A remote desktop has no CPU/memory/disk figures to show — nothing on the
+    // far side to ask — so the panel switches to the session's own telemetry.
+    in property <bool> remote-session: false;
+    in property <string> session-resolution;   // e.g. "1374 × 1040"
+    in property <string> session-fps;          // e.g. "58 fps"
+    in property <string> net-top-label;        // names the top graph when it is not the server NIC
     callback select-net-iface(string);
 
     // --- Top-right popups --------------------------------------------------
@@ -995,9 +1002,13 @@ export component AppWindow inherits Window {
     in-out property <bool> paste-confirm-enabled: true;
     in-out property <bool> right-click-copy: false;
     callback set-right-click-copy(bool);
+    in-out property <bool> osc52-clipboard: true;   // #605
+    callback set-osc52-clipboard(bool);
     callback set-paste-confirm-enabled(bool);
     in-out property <bool> extra-paste-shortcuts-enabled: true;
     callback set-extra-paste-shortcuts-enabled(bool);
+    in-out property <bool> prompt-hint-enabled: true;
+    callback set-prompt-hint-enabled(bool);
     // SSH keepalive (Settings › Connection, #515).
     in-out property <bool> ssh-keepalive-enabled: true;
     in-out property <int> ssh-keepalive-interval: 30;
@@ -1039,9 +1050,11 @@ export component AppWindow inherits Window {
     in-out property <bool> mcp-use-saved-credentials: true;
     in-out property <bool> mcp-allow-commands: true;
     in-out property <bool> mcp-allow-file-transfers: true;
+    in-out property <bool> mcp-allow-sudo: false;     // #614
+    in-out property <bool> mcp-audit-enabled: true;   // #614
     // MCP client config snippet shown in Settings › MCP (set by Rust).
     in property <string> mcp-config-json;
-    callback set-mcp-permissions(bool, bool, bool, bool);
+    callback set-mcp-permissions(bool, bool, bool, bool, bool, bool);
     callback add-wsl-profile(string, string, string);
     callback remove-wsl-profile(string);
     callback pick-wsl-directory();
@@ -1162,10 +1175,12 @@ export component AppWindow inherits Window {
     // Group create / rename dialog (#41).
     in-out property <bool> group-dialog-open: false;
     in-out property <string> group-dialog-orig;    // "" = create, else rename
+    // Create inside this folder path ("" = top level) (#590).
+    in-out property <string> group-dialog-parent;
     in-out property <string> group-dialog-name;
     in-out property <string> group-dialog-error;
     callback delete-group(string /* name */);
-    callback submit-group(string /* orig */, string /* name */) -> string;
+    callback submit-group(string /* orig */, string /* parent */, string /* name */) -> string;
     callback toggle-theme();               // flip dark ↔ light
     // Session sync / broadcast input (#78 pt.4): mirror keystrokes to every
     // online session. Default off (it types into ALL sessions at once).
@@ -1406,6 +1421,22 @@ export component AppWindow inherits Window {
                            float /* nx */, float /* ny */);
     in-out property <string> active-tab-id: "welcome";
     in property <[TerminalState]> terminals;
+    // RDP tabs (#558): one row per rdp-* tab, carrying both the card and the
+    // latest decoded frame, so the desktop is painted inside the tab.
+    in property <[RdpTabState]> rdp-tabs;
+    callback rdp-reconnect(string /* tab-id */);
+    callback rdp-disconnect(string /* tab-id */);
+    callback rdp-external(string /* tab-id */);
+    callback rdp-pointer-moved(string, int /* x */, int /* y */, int /* buttons */);
+    callback rdp-pointer-pressed(string, int, int, int);
+    callback rdp-pointer-released(string, int, int, int);
+    callback rdp-pointer-cancelled(string);
+    callback rdp-wheel(string, int, int, float /* delta-x */, float /* delta-y */);
+    callback rdp-zoom(string, int, int, int /* notches */);
+    // The pane's size in logical pixels: the session resizes the desktop to it.
+    callback rdp-resize(string, int, int);
+    callback rdp-key-text(string, string /* text */, bool /* down */, int /* modifiers */);
+    callback rdp-key-special(string, int /* key id */, bool /* down */);
 
     // --- Dialog state ------------------------------------------------------
     in-out property <bool> dialog-open: false;
@@ -1546,6 +1577,9 @@ export component AppWindow inherits Window {
     callback edit-session(string /* session-id */);
     callback duplicate-session(string /* session-id */);
     callback move-session(string /* session-id */, string /* group */);
+    // Quick Connect label colours (#561): "#rrggbb", or "" to clear.
+    callback set-session-color(string /* session-id */, string /* color */);
+    callback set-group-color(string /* group */, string /* color */);
     callback reorder-session(string /* session-id */, int /* dir: -1 up, 1 down */) -> bool;
     callback reorder-session-end();
     callback toggle-group(string /* group */);
@@ -2783,18 +2817,30 @@ export component AppWindow inherits Window {
                         edit-session(id) => { root.edit-session(id); }
                         duplicate-session(id) => { root.duplicate-session(id); }
                         move-session(id, group) => { root.move-session(id, group); }
+                        set-session-color(id, c) => { root.set-session-color(id, c); }
+                        set-group-color(g, c) => { root.set-group-color(g, c); }
                         reorder-session(id, dir) => { return root.reorder-session(id, dir); }
                         reorder-end => { root.reorder-session-end(); }
                         toggle-group(group) => { root.toggle-group(group); }
                         new-group => {
                             root.group-dialog-orig = "";
+                            root.group-dialog-parent = "";
                             root.group-dialog-name = "";
                             root.group-dialog-error = "";
                             root.group-dialog-open = true;
                         }
-                        edit-group(name) => {
-                            root.group-dialog-orig = name;
-                            root.group-dialog-name = name;
+                        new-subgroup(parent) => {
+                            root.group-dialog-orig = "";
+                            root.group-dialog-parent = parent;
+                            root.group-dialog-name = "";
+                            root.group-dialog-error = "";
+                            root.group-dialog-open = true;
+                        }
+                        // Rename edits the folder's own name; it stays where it is (#590).
+                        edit-group(path, own-name) => {
+                            root.group-dialog-orig = path;
+                            root.group-dialog-parent = "";
+                            root.group-dialog-name = own-name;
                             root.group-dialog-error = "";
                             root.group-dialog-open = true;
                         }
@@ -3168,6 +3214,29 @@ export component AppWindow inherits Window {
                         }
                     }
 
+                    // RDP tabs (#558): the session card for a remote desktop tab.
+                    // The desktop is painted by the system client in its own
+                    // window — this is the tab, so the session stays reachable
+                    // from the strip instead of getting lost in the taskbar.
+                    for rdp in root.rdp-tabs : RdpView {
+                        visible: rdp.id == pane.active-id;
+                        width: rdp.id == pane.active-id ? parent.width : 0px;
+                        height: rdp.id == pane.active-id ? parent.height : 0px;
+                        info: rdp;
+                        reconnect => { root.rdp-reconnect(rdp.id); }
+                        disconnect => { root.rdp-disconnect(rdp.id); }
+                        open-external => { root.rdp-external(rdp.id); }
+                        pointer-moved(x, y, buttons) => { root.rdp-pointer-moved(rdp.id, x, y, buttons); }
+                        pointer-pressed(x, y, buttons) => { root.rdp-pointer-pressed(rdp.id, x, y, buttons); }
+                        pointer-released(x, y, buttons) => { root.rdp-pointer-released(rdp.id, x, y, buttons); }
+                        pointer-cancelled => { root.rdp-pointer-cancelled(rdp.id); }
+                        wheel(x, y, dx, dy) => { root.rdp-wheel(rdp.id, x, y, dx, dy); }
+                        zoom(x, y, notches) => { root.rdp-zoom(rdp.id, x, y, notches); }
+                        resize(w, h) => { root.rdp-resize(rdp.id, w, h); }
+                        key-text(text, down, modifiers) => { root.rdp-key-text(rdp.id, text, down, modifiers); }
+                        key-special(id, down) => { root.rdp-key-special(rdp.id, id, down); }
+                    }
+
                     // Windows may show the terminal model being reconstructed when
                     // restoring from minimize (#183). Cover the terminal area until
                     // the restore repaint settles; the underlying PTY/buffer is
@@ -3377,6 +3446,10 @@ export component AppWindow inherits Window {
                     net-ifaces: root.net-ifaces;
                     net-selected: root.net-selected;
                     net-show-selector: root.net-show-selector;
+                    net-top-label: root.net-top-label;
+                    remote-session: root.remote-session;
+                    session-resolution: root.session-resolution;
+                    session-fps: root.session-fps;
                     disks: root.disks;
                     system-info-available: root.system-info-available;
                     proc-available: root.proc-available;
@@ -3462,18 +3535,30 @@ export component AppWindow inherits Window {
                     edit-session(id) => { root.edit-session(id); }
                     duplicate-session(id) => { root.duplicate-session(id); }
                     move-session(id, group) => { root.move-session(id, group); }
+                    set-session-color(id, c) => { root.set-session-color(id, c); }
+                    set-group-color(g, c) => { root.set-group-color(g, c); }
                     reorder-session(id, dir) => { return root.reorder-session(id, dir); }
                     reorder-end => { root.reorder-session-end(); }
                     toggle-group(group) => { root.toggle-group(group); }
                     new-group => {
                         root.group-dialog-orig = "";
+                        root.group-dialog-parent = "";
                         root.group-dialog-name = "";
                         root.group-dialog-error = "";
                         root.group-dialog-open = true;
                     }
-                    edit-group(name) => {
-                        root.group-dialog-orig = name;
-                        root.group-dialog-name = name;
+                    new-subgroup(parent) => {
+                        root.group-dialog-orig = "";
+                        root.group-dialog-parent = parent;
+                        root.group-dialog-name = "";
+                        root.group-dialog-error = "";
+                        root.group-dialog-open = true;
+                    }
+                    // Rename edits the folder's own name; it stays where it is (#590).
+                    edit-group(path, own-name) => {
+                        root.group-dialog-orig = path;
+                        root.group-dialog-parent = "";
+                        root.group-dialog-name = own-name;
                         root.group-dialog-error = "";
                         root.group-dialog-open = true;
                     }
@@ -4656,7 +4741,7 @@ export component AppWindow inherits Window {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             width: 340px;
-            height: 208px;
+            height: root.group-dialog-parent != "" ? 232px : 208px;
             background: Theme.popup-bg;
             border-radius: Theme.radius-md;
             border-width: 1px;
@@ -4669,12 +4754,21 @@ export component AppWindow inherits Window {
                 padding: 18px;
                 spacing: 12px;
                 Text {
-                    text: root.group-dialog-orig == ""
-                        ? (root.lang-en ? "New group" : "新建分组")
-                        : (root.lang-en ? "Edit group" : "编辑分组");
+                    text: root.group-dialog-orig != ""
+                        ? (root.lang-en ? "Edit group" : "编辑分组")
+                        : root.group-dialog-parent != ""
+                        ? (root.lang-en ? "New subgroup" : "新建子分组")
+                        : (root.lang-en ? "New group" : "新建分组");
                     color: Theme.text-primary;
                     font-size: Theme.fs-lg;
                     font-weight: 700;
+                }
+                // Where a new subgroup will live (#590).
+                if root.group-dialog-parent != "" : Text {
+                    text: (root.lang-en ? "Inside: " : "位于：") + root.group-dialog-parent;
+                    color: Theme.text-muted;
+                    font-size: Theme.fs-sm;
+                    overflow: elide;
                 }
                 Text {
                     text: @tr("Group name");
@@ -4691,6 +4785,7 @@ export component AppWindow inherits Window {
                         if (root.group-dialog-name != "") {
                             root.group-dialog-error = root.submit-group(
                                 root.group-dialog-orig,
+                                root.group-dialog-parent,
                                 root.group-dialog-name,
                             );
                             if (root.group-dialog-error == "") {
@@ -4720,6 +4815,7 @@ export component AppWindow inherits Window {
                         clicked => {
                             root.group-dialog-error = root.submit-group(
                                 root.group-dialog-orig,
+                                root.group-dialog-parent,
                                 root.group-dialog-name,
                             );
                             if (root.group-dialog-error == "") {
@@ -6403,7 +6499,9 @@ export component AppWindow inherits Window {
                     session-log-dir-custom: root.session-log-dir-custom;
                     paste-confirm-enabled <=> root.paste-confirm-enabled;
                     right-click-copy <=> root.right-click-copy;
+                    osc52-clipboard <=> root.osc52-clipboard;
                     extra-paste-shortcuts-enabled <=> root.extra-paste-shortcuts-enabled;
+                    prompt-hint-enabled <=> root.prompt-hint-enabled;
                     ssh-keepalive-enabled <=> root.ssh-keepalive-enabled;
                     ssh-keepalive-interval <=> root.ssh-keepalive-interval;
                     ssh-keepalive-max <=> root.ssh-keepalive-max;
@@ -6414,6 +6512,8 @@ export component AppWindow inherits Window {
                     mcp-use-saved-credentials <=> root.mcp-use-saved-credentials;
                     mcp-allow-commands <=> root.mcp-allow-commands;
                     mcp-allow-file-transfers <=> root.mcp-allow-file-transfers;
+                    mcp-allow-sudo <=> root.mcp-allow-sudo;
+                    mcp-audit-enabled <=> root.mcp-audit-enabled;
                     mcp-config-json: root.mcp-config-json;
                     copy-text(t) => { root.copy-text(t); }
                     wallpaper-overlay <=> root.wallpaper-overlay;
@@ -6558,7 +6658,9 @@ export component AppWindow inherits Window {
                     open-session-log-dir => { root.open-session-log-dir(); }
                     set-paste-confirm-enabled(v) => { root.set-paste-confirm-enabled(v); }
                     set-right-click-copy(v) => { root.set-right-click-copy(v); }
+                    set-osc52-clipboard(v) => { root.set-osc52-clipboard(v); }
                     set-extra-paste-shortcuts-enabled(v) => { root.set-extra-paste-shortcuts-enabled(v); }
+                    set-prompt-hint-enabled(v) => { root.set-prompt-hint-enabled(v); }
                     set-ssh-keepalive(on, interval, max) => { root.set-ssh-keepalive(on, interval, max); }
                     set-zen-mode(v) => { root.set-zen-mode(v); }
                     set-welcome-as-sidebar(v) => { root.set-welcome-as-sidebar(v); }
@@ -6570,8 +6672,8 @@ export component AppWindow inherits Window {
                         }
                         root.set-quick-commands-as-sidebar(v);
                     }
-                    set-mcp-permissions(enabled, credentials, commands, files) => {
-                        root.set-mcp-permissions(enabled, credentials, commands, files);
+                    set-mcp-permissions(enabled, credentials, commands, files, sudo, audit) => {
+                        root.set-mcp-permissions(enabled, credentials, commands, files, sudo, audit);
                     }
                     add-wsl-profile(name, distribution, directory) => { root.add-wsl-profile(name, distribution, directory); }
                     remove-wsl-profile(id) => { root.remove-wsl-profile(id); }

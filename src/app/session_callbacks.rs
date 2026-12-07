@@ -84,6 +84,9 @@ pub(crate) fn wire_session_callbacks(
     // Detached editor window of this window (#494): connects pass it down to
     // the session event pump through `ConnectCtx`.
     editor: slint::Weak<EditorWindow>,
+    // RDP clients opened from this window (#558); the connect branch hands a
+    // session to it instead of starting a terminal.
+    rdp: Arc<Mutex<RdpHost>>,
 ) {
     window.global::<crate::ui::JumpSearch>().on_matches(|label, query| {
         super::jump_picker::matches(label.as_str(), query.as_str())
@@ -827,6 +830,56 @@ pub(crate) fn wire_session_callbacks(
         });
     }
 
+    // Quick Connect label colours (#561): a session's own colour, and a
+    // folder's. Both arrive as "#rrggbb" from the palette, or "" to clear;
+    // the store normalises and rejects anything else.
+    {
+        let weak = window.as_weak();
+        let store = store.clone();
+        let sessions_model = sessions_model.clone();
+        let registry = registry.clone();
+        window.on_set_session_color(move |id: SharedString, color: SharedString| {
+            let changed = {
+                let mut s = store.borrow_mut();
+                let changed = s.set_session_color(id.as_str(), color.as_str());
+                if changed {
+                    if let Err(err) = s.save() {
+                        tracing::warn!("failed to save config: {err:#}");
+                    }
+                }
+                changed
+            };
+            if !changed {
+                return;
+            }
+            sync_sessions_for_window(&weak, &store.borrow(), &sessions_model);
+            registry.broadcast_config_changed();
+            if let Some(w) = weak.upgrade() {
+                let _ = w.get_sessions();
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let store = store.clone();
+        let sessions_model = sessions_model.clone();
+        let registry = registry.clone();
+        window.on_set_group_color(move |group: SharedString, color: SharedString| {
+            {
+                let mut s = store.borrow_mut();
+                s.set_session_group_color(group.as_str(), color.as_str());
+                if let Err(err) = s.save() {
+                    tracing::warn!("failed to save config: {err:#}");
+                }
+            }
+            sync_sessions_for_window(&weak, &store.borrow(), &sessions_model);
+            registry.broadcast_config_changed();
+            if let Some(w) = weak.upgrade() {
+                let _ = w.get_sessions();
+            }
+        });
+    }
+
     // Drag-to-reorder a host card among its same-group siblings. The stored
     // Vec order is the display order (no alphabetical sort), so a swap plus
     // re-sync is all it takes. Reordering while the list is filtered would map
@@ -903,9 +956,9 @@ pub(crate) fn wire_session_callbacks(
         });
     }
 
-    // Collapse / expand a group in the welcome list (#41). Toggling flips the
-    // `collapsed` flag on every row of that group in place — no full re-sync —
-    // so the open/closed state stays put until the list is actually rebuilt.
+    // Collapse / expand a group in the welcome list (#41). The state is
+    // stored first and the rows re-derived in place (same row count), so
+    // nested folders below follow their parent (#590).
     {
         let weak = window.as_weak();
         let store = store.clone();
@@ -920,25 +973,12 @@ pub(crate) fn wire_session_callbacks(
             }
             use slint::Model as _;
             let target = group.to_string();
-            let n = sessions_model.row_count();
-            // New state = the opposite of the group's first row.
-            let mut new_state = false;
-            for i in 0..n {
-                if let Some(row) = sessions_model.row_data(i) {
-                    if row.group.as_str() == target {
-                        new_state = !row.collapsed;
-                        break;
-                    }
-                }
-            }
-            for i in 0..n {
-                if let Some(mut row) = sessions_model.row_data(i) {
-                    if row.group.as_str() == target {
-                        row.collapsed = new_state;
-                        sessions_model.set_row_data(i, row);
-                    }
-                }
-            }
+            // New state = the opposite of the group's current one.
+            let new_state = !(0..sessions_model.row_count())
+                .filter_map(|i| sessions_model.row_data(i))
+                .find(|row| row.group.as_str() == target)
+                .map(|row| row.collapsed)
+                .unwrap_or(false);
             {
                 let mut store = store.borrow_mut();
                 store.set_session_group_collapsed(&target, new_state);
@@ -946,6 +986,14 @@ pub(crate) fn wire_session_callbacks(
                     tracing::warn!("failed to save Quick Connect folder state: {err:#}");
                 }
             }
+            // Collapsing hides every subfolder too (#590), so re-derive the
+            // rows. The row count never changes on collapse (rows are hidden,
+            // not removed), so this stays an in-place update.
+            let query = weak
+                .upgrade()
+                .map(|w| w.get_host_search_query().to_string())
+                .unwrap_or_default();
+            refresh_session_rows_in_place(&store.borrow(), &sessions_model, &query);
             if let Some(w) = weak.upgrade() {
                 let _ = w.get_sessions();
             }
@@ -958,14 +1006,34 @@ pub(crate) fn wire_session_callbacks(
         let store = store.clone();
         let sessions_model = sessions_model.clone();
         let registry = registry.clone();
-        window.on_submit_group(move |orig: SharedString, name: SharedString| {
-            let trimmed = name.trim();
+        window.on_submit_group(move |orig: SharedString, parent: SharedString, name: SharedString| {
+            // The dialog edits one folder's own name; the full path is
+            // composed here (#590). Create: inside `parent` ("" = top level).
+            // Rename: the folder stays under its current parent. A "/" in the
+            // name nests further, like typing a path.
+            let base = if orig.is_empty() {
+                parent.to_string()
+            } else {
+                group_parent(orig.as_str()).unwrap_or("").to_string()
+            };
+            let leaf = normalize_group_path(name.as_str());
+            let target = if base.is_empty() || leaf.is_empty() {
+                leaf.clone()
+            } else {
+                format!("{base}/{leaf}")
+            };
+            let trimmed = target.as_str();
             let error = {
                 let s = store.borrow();
-                if trimmed.is_empty() {
+                if leaf.is_empty() {
                     Some(t("请输入分组名称", "Enter a group name"))
                 } else if is_reserved_session_group(trimmed) {
                     Some(t("该名称为系统保留分组", "This group name is reserved"))
+                } else if !orig.is_empty()
+                    && trimmed != orig.as_str()
+                    && group_in_subtree(trimmed, orig.as_str())
+                {
+                    Some(t("不能把分组移动到它自己里面", "A group cannot be moved into itself"))
                 } else if (orig.is_empty() || !trimmed.eq_ignore_ascii_case(orig.as_str()))
                     && s.session_group_exists(trimmed)
                 {
@@ -981,6 +1049,13 @@ pub(crate) fn wire_session_callbacks(
                 let mut s = store.borrow_mut();
                 if orig.is_empty() {
                     s.add_group(trimmed.to_string());
+                    // Open the folders above a new subgroup, so it shows up
+                    // where it was created instead of inside a closed parent.
+                    if !base.is_empty() {
+                        for folder in std::iter::once(base.as_str()).chain(group_ancestors(&base)) {
+                            s.set_session_group_collapsed(folder, false);
+                        }
+                    }
                 } else {
                     s.rename_group(orig.as_str(), trimmed.to_string());
                 }
@@ -1749,6 +1824,11 @@ pub(crate) fn wire_session_callbacks(
         let local_net_hist = local_net_hist.clone();
         let sftp_follow_cd = sftp_follow_cd.clone();
         let tab_routes = tab_routes.clone();
+        // The RDP branch (#558) registers its tab on its own, without a terminal
+        // state, so it re-flattens the panes itself.
+        let connect_panes = panes_model.clone();
+        let connect_splitters = splitters_model.clone();
+        let connect_rdp = rdp.clone();
         let repeat_guard = RefCell::new(DoubleClickGuard::default());
         window.on_connect_session(move |id: SharedString| {
             let id = id.to_string();
@@ -1782,23 +1862,48 @@ pub(crate) fn wire_session_callbacks(
             if let Some(w) = weak.upgrade() {
                 super::recents::record(&w, &store, &id);
             }
-            // ── RDP: hand the saved account to the system client, open no tab ──
-            // FinalShell does the same thing: meatshell stores host / port /
-            // user / password and starts the operating system's own remote
-            // desktop client (mstsc on Windows), so the session lives in a
-            // native window rather than in one of our tabs.
+            // ── RDP: a real tab that owns the system client (#558) ──
+            // The desktop still opens in the client's own window — meatshell
+            // does not speak RDP — but the session now lives in the tab strip:
+            // it can be switched to, shows its state, and closing the tab hangs
+            // the client up instead of leaving an orphan window behind.
             if session.kind == SessionKind::Rdp {
-                let message = match crate::rdp::launch(&session) {
-                    Ok(started) => format!(
-                        "{} {}",
-                        t("已用系统远程桌面打开", "Opened with the system remote desktop client"),
-                        started
-                    ),
-                    Err(err) => format!("{}: {err}", t("RDP 启动失败", "Failed to start RDP")),
-                };
-                tracing::info!("{message}");
+                let tab_id = format!("rdp-{}", uuid::Uuid::new_v4());
+                let tab_title = session.name.clone();
+                let conn_label = format!("rdp {}:{}", session.host, session.port);
+                tab_statuses.lock().unwrap().insert(
+                    tab_id.clone(),
+                    TabStatus {
+                        host: conn_label,
+                        user: session.user.clone(),
+                        session_id: id.clone(),
+                        state: 0,
+                        is_local: false,
+                        is_rdp: true,
+                        ..Default::default()
+                    },
+                );
+                tabs_model.push(TabInfo {
+                    id: tab_id.clone().into(),
+                    title_len: tab_title_len(&tab_title),
+                    title: tab_title.into(),
+                    kind: "rdp".into(),
+                    // "Running" from the strip's point of view; the card turns
+                    // the dot amber once the client exits.
+                    connected: true,
+                    local: false,
+                });
+                layout.borrow_mut().add_tab(tab_id.clone());
                 if let Some(w) = weak.upgrade() {
-                    w.set_ssh_import_hint(message.into());
+                    refresh_panes(
+                        &w,
+                        &layout.borrow(),
+                        content_size.get(),
+                        &tabs_model,
+                        &connect_panes,
+                        &connect_splitters,
+                    );
+                    super::rdp_tabs::open(&w, &connect_rdp, &tab_id, &session);
                 }
                 return;
             }
@@ -1813,8 +1918,8 @@ pub(crate) fn wire_session_callbacks(
                 }
                 SessionKind::Telnet => format!("telnet {}:{}", session.host, session.port),
                 SessionKind::Local => format!("local {}", session.name),
-                // RDP opens in the system client instead of a tab (see the
-                // early return above); this label only exists for completeness.
+                // RDP has its own tab branch above (#558); this label only
+                // exists so the match stays exhaustive.
                 SessionKind::Rdp => format!("rdp {}:{}", session.host, session.port),
             };
             // Compatibility mode also suppresses the SFTP side-channel so
@@ -2055,6 +2160,7 @@ pub(crate) fn wire_session_callbacks(
                     action_link_flags: action_link_flags(&store.borrow()),
                     csi_state: CsiState::Normal,
                     csi_pending: Vec::new(),
+                    osc52_clipboard: None,
                     raw: std::collections::VecDeque::new(),
                     session_log: None,
                     session_log_spec: session_log_spec(&session),
@@ -2296,6 +2402,11 @@ pub(super) fn listen_for_config_changes(ctx: &WinCtx, sessions_model: &Rc<VecMod
                 // Command-bar visibility is a global preference.
                 w.set_cmd_bar_hidden(store.borrow().cmd_bar_hidden());
                 w.set_right_click_copy(store.borrow().right_click_copy());
+                let prompt_hint_enabled = store.borrow().prompt_hint_enabled();
+                w.set_prompt_hint_enabled(prompt_hint_enabled);
+                if !prompt_hint_enabled {
+                    super::terminal_ui::clear_all_hints(&w);
+                }
                 // Persisted terminal font size (settings stepper) is global too.
                 w.set_term_font_size(store.borrow().font_size() as f32);
                 // SSH keepalive (#515) is a client-wide setting.

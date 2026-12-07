@@ -300,6 +300,15 @@ msgstr "分组名称"
 msgid "Move to"
 msgstr "移动到"
 
+msgid "Color"
+msgstr "颜色"
+
+msgid "No color"
+msgstr "无颜色"
+
+msgid "New subgroup"
+msgstr "新建子分组"
+
 msgid "Status"
 msgstr "运行状态"
 
@@ -1122,3 +1131,24 @@ msgstr "全选"
 
 msgid "Clear selection"
 msgstr "取消全选"
+
+msgid "Reconnect"
+msgstr "重新连接"
+
+msgid "Disconnect"
+msgstr "断开连接"
+
+msgid "The desktop opens in the system remote desktop window; closing this tab ends the session."
+msgstr "远程桌面在系统客户端窗口中打开；关闭此标签页会结束该会话。"
+
+msgid "Remote session"
+msgstr "远程会话"
+
+msgid "Resolution"
+msgstr "分辨率"
+
+msgid "Frame rate"
+msgstr "帧率"
+
+msgid "Session traffic"
+msgstr "会话带宽"

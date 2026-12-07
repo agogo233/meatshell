@@ -26,6 +26,7 @@ mod helpers;
 mod hit_test;
 #[cfg(windows)]
 mod jump_list;
+mod clipboard_paste;
 mod key_input;
 pub mod launch;
 mod local_shells;
@@ -35,6 +36,7 @@ mod port_forward;
 mod prompt_hint;
 mod session_trigger;
 mod quick_commands;
+mod rdp_tabs;
 mod recents;
 mod resource_ui;
 mod save_tab_session;
@@ -101,6 +103,7 @@ use self::prompt_hint::*;
 pub(crate) use self::session_callbacks::*;
 use self::session_trigger::*;
 use self::quick_commands::*;
+use self::rdp_tabs::*;
 use self::resource_ui::*;
 use self::session_event::*;
 use self::session_models::*;
@@ -168,6 +171,10 @@ type BundleMailbox = Arc<Mutex<Vec<BundleDelivery>>>;
 #[path = "../tests/app/terminal_ingest/mod.rs"]
 mod ingest_frame_tests;
 
+#[cfg(test)]
+#[path = "../tests/app/rdp_tabs/mod.rs"]
+mod rdp_tab_tests;
+
 use anyhow::{Context, Result};
 use i_slint_backend_winit::WinitWindowAccessor;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -176,8 +183,9 @@ use tokio::runtime::Runtime;
 
 use crate::app::core::{AppCore, TabRoute, TabRoutes, WindowRegistry, WindowState};
 use crate::config::{
-    is_reserved_session_group, named_display_groups, AuthMethod, ConfigFile, ConfigStore,
-    OutputHighlightRule, Secret, Session, SessionKind, SessionLogMode,
+    group_ancestors, group_depth, group_in_subtree, group_leaf, group_parent,
+    is_reserved_session_group, named_display_groups, normalize_group_path, AuthMethod, ConfigFile,
+    ConfigStore, OutputHighlightRule, Secret, Session, SessionKind, SessionLogMode,
 };
 use crate::i18n::t;
 use crate::layout::{LogicalRect, TerminalWheelHit};

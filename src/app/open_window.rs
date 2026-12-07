@@ -379,6 +379,8 @@ pub(crate) fn open_window(
         window.set_mcp_use_saved_credentials(s.mcp_use_saved_credentials());
         window.set_mcp_allow_commands(s.mcp_allow_commands());
         window.set_mcp_allow_file_transfers(s.mcp_allow_file_transfers());
+        window.set_mcp_allow_sudo(s.mcp_allow_sudo());
+        window.set_mcp_audit_enabled(s.mcp_audit_enabled());
         // Settings › MCP: ready-to-paste client config with this exe's real path.
         let (command, args) = crate::mcp::client_launch();
         window.set_mcp_config_json(crate::mcp::client_config_json(&command, &args).into());
@@ -386,12 +388,14 @@ pub(crate) fn open_window(
 
     {
         let store = store.clone();
-        window.on_set_mcp_permissions(move |enabled, credentials, commands, files| {
+        window.on_set_mcp_permissions(move |enabled, credentials, commands, files, sudo, audit| {
             let mut settings = store.borrow_mut();
             settings.set_mcp_enabled(enabled);
             settings.set_mcp_use_saved_credentials(credentials);
             settings.set_mcp_allow_commands(commands);
             settings.set_mcp_allow_file_transfers(files);
+            settings.set_mcp_allow_sudo(sudo);
+            settings.set_mcp_audit_enabled(audit);
             let _ = settings.save();
         });
     }
@@ -631,6 +635,23 @@ pub(crate) fn open_window(
             registry.broadcast_config_changed();
         });
     }
+    window.set_osc52_clipboard(store.borrow().osc52_clipboard_enabled());
+    OSC52_CLIPBOARD_ENABLED.store(
+        store.borrow().osc52_clipboard_enabled(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    {
+        let store = store.clone();
+        let registry = registry.clone();
+        window.on_set_osc52_clipboard(move |enabled| {
+            OSC52_CLIPBOARD_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+            let mut store = store.borrow_mut();
+            store.set_osc52_clipboard_enabled(enabled);
+            let _ = store.save();
+            drop(store);
+            registry.broadcast_config_changed();
+        });
+    }
     window.set_extra_paste_shortcuts_enabled(store.borrow().extra_paste_shortcuts_enabled());
     window.set_zen_mode(store.borrow().zen_mode());
     {
@@ -739,6 +760,26 @@ pub(crate) fn open_window(
             let mut s = store.borrow_mut();
             s.set_extra_paste_shortcuts_enabled(enabled);
             let _ = s.save();
+        });
+    }
+    // Terminal command hints (#607): disabled also clears any popup already
+    // showing, so the switch takes effect immediately.
+    window.set_prompt_hint_enabled(store.borrow().prompt_hint_enabled());
+    {
+        let store = store.clone();
+        let registry = registry.clone();
+        let weak = window.as_weak();
+        window.on_set_prompt_hint_enabled(move |enabled| {
+            let mut store = store.borrow_mut();
+            store.set_prompt_hint_enabled(enabled);
+            let _ = store.save();
+            drop(store);
+            if !enabled {
+                if let Some(w) = weak.upgrade() {
+                    super::terminal_ui::clear_all_hints(&w);
+                }
+            }
+            registry.broadcast_config_changed();
         });
     }
     {
@@ -1681,6 +1722,11 @@ pub(crate) fn open_window(
 
     let terminals_model: Rc<VecModel<TerminalState>> = Rc::new(VecModel::default());
     window.set_terminals(ModelRc::from(terminals_model.clone()));
+    // RDP tabs (#558): one card per remote desktop session, see rdp_tabs.rs.
+    let rdp_tabs_model: Rc<VecModel<RdpTabState>> = Rc::new(VecModel::default());
+    window.set_rdp_tabs(ModelRc::from(rdp_tabs_model.clone()));
+    let rdp_host: Arc<Mutex<RdpHost>> = Arc::new(Mutex::new(RdpHost::default()));
+    super::rdp_tabs::wire(&window, rdp_host.clone());
 
     // Split-pane layout tree (v0.5). Starts as a single pane owning the welcome
     // tab; tab opens/closes/moves mutate it and re-flatten into the `panes`
@@ -2213,6 +2259,9 @@ pub(crate) fn open_window(
     // Per-tab connection status + remote resources, the latest local sample,
     // and the local machine's network history (bottom sparkline).
     let tab_statuses: TabStatuses = Arc::new(Mutex::new(HashMap::new()));
+    // RDP tabs feed this store from their own sampler (frame rate, stream
+    // throughput); the panel reads it like any other tab's figures.
+    super::rdp_tabs::attach_statuses(&rdp_host, tab_statuses.clone());
     let local_snap: LocalSnap = Arc::new(Mutex::new(SystemSnapshot::default()));
     let local_net_hist: NetHist = Arc::new(Mutex::new(vec![0.0; NET_HISTORY_LEN]));
 
@@ -2383,6 +2432,7 @@ pub(crate) fn open_window(
             dock_stacks: dock_stacks.clone(),
             tabs_model: tabs_model.clone(),
             terminals_model: terminals_model.clone(),
+            rdp: rdp_host.clone(),
             panes_model: panes_model.clone(),
             splitters_model: splitters_model.clone(),
             timers: window_timers.clone(),
@@ -2506,7 +2556,11 @@ pub(crate) fn open_window(
         tab_titles.clone(),
         bundle_mailbox.clone(),
         editor_win.as_weak(),
+        rdp_host.clone(),
     );
+    // Session logging (#session-log): fork lost this wiring in an earlier
+    // merge; upstream's call site restores it.
+    super::tab_session_log::wire(&window, store.clone(), bufs.clone());
 
     // Tab-bar "+" launch menu: local shells + WSL profiles (#launch).
     window.set_launch_shells(launch_shell_model(&store.borrow()));
@@ -2890,6 +2944,7 @@ pub(crate) fn open_window(
         sftp_handles.clone(),
         sftp_last_cwd.clone(),
         tab_titles.clone(),
+        rdp_host.clone(),
     );
     // Editor tabs (#494): the `editor-docs` rows the embedded `EditorPane`
     // panes and the SFTP panel share, plus the window's tab/panes models.
@@ -3044,6 +3099,7 @@ pub(crate) fn open_window(
     let tick_local = local_snap.clone();
     let tick_net = local_net_hist.clone();
     let tick_activity = activity.clone();
+    let tick_rdp = rdp_host.clone();
     let mut bg_tick = 0u32;
     let timer = slint::Timer::default();
     timer.start(
@@ -3079,6 +3135,9 @@ pub(crate) fn open_window(
 
             // Everything (status, CPU/mem/swap, both graphs) follows the
             // active tab; refresh_sidebar reads the stores we just updated.
+            // RDP tabs have no sampler of their own — their numbers are the
+            // session's own counters, turned into rates here.
+            super::rdp_tabs::sample_sessions(&tick_rdp);
             if sidebar_updates_visible(&window) {
                 refresh_sidebar(&window, &tick_statuses, &tick_local, &tick_net);
             }

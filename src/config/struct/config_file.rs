@@ -91,6 +91,11 @@ pub(crate) const PREVIOUS_DEFAULT_WALLPAPER_OVERLAY: f32 =
     1.0 - PREVIOUS_DEFAULT_WALLPAPER_TRANSPARENCY;
 pub(crate) const DEFAULT_WALLPAPER_TRANSPARENCY: f32 = 0.15;
 pub(crate) const DEFAULT_WALLPAPER_OVERLAY: f32 = 1.0 - DEFAULT_WALLPAPER_TRANSPARENCY;
+/// Wallpaper transparency each display mode starts from: choosing a mode in
+/// Settings moves the transparency slider here, and it stays adjustable. A
+/// sharp wallpaper needs more panel behind text; a blurred one can show more.
+pub(crate) const TRANSPARENT_MODE_WALLPAPER_TRANSPARENCY: f32 = 0.20;
+pub(crate) const FROSTED_MODE_WALLPAPER_TRANSPARENCY: f32 = 0.60;
 
 pub(crate) fn default_sidebar_width() -> f32 {
     220.0
@@ -307,6 +312,11 @@ pub struct ConfigFile {
     /// `Some([])` means the user explicitly expanded every folder.
     #[serde(default)]
     pub collapsed_session_groups: Option<Vec<String>>,
+    /// Quick Connect folder label colours (#561): display group name
+    /// ("default" for ungrouped, "system"/"agents" for the built-in folders)
+    /// → lowercase `#rrggbb`. Folders without an entry use the theme colours.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub session_group_colors: std::collections::BTreeMap<String, String>,
     /// Stored inverted ("don't follow") so both serde and the Default derive
     /// yield `false` = the feature defaults to ON: the SFTP panel follows the
     /// terminal's cd (OSC 7) unless the user opts out in Interface settings.
@@ -326,10 +336,19 @@ pub struct ConfigFile {
     /// Right-click copies a selection or pastes when no selection exists.
     #[serde(default)]
     pub right_click_copy: bool,
+    /// Stored inverted so configs from before #605 get the default: remote
+    /// programs (tmux, Claude Code, Codex, Neovim) may copy to the local
+    /// clipboard with OSC 52. Reading the clipboard is never allowed.
+    #[serde(default)]
+    pub osc52_clipboard_disabled: bool,
     /// Stored inverted so Ctrl+Alt+V, Shift+Insert, and middle-click paste stay
     /// enabled for existing users (#300).
     #[serde(default)]
     pub extra_paste_shortcuts_disabled: bool,
+    /// Stored inverted so inline terminal command completion hints stay enabled
+    /// for existing users unless explicitly turned off in Input settings.
+    #[serde(default)]
+    pub prompt_hint_disabled: bool,
     /// User-customised keyboard shortcuts: action id → chord string such as
     /// "Ctrl+Shift+C". Only overrides are stored; an action missing here uses
     /// its built-in (platform-specific) default, so "reset all" is just
@@ -554,6 +573,15 @@ pub struct ConfigFile {
     /// Allow MCP clients to upload local files and download remote files.
     #[serde(default = "default_mcp_preview_enabled")]
     pub mcp_allow_file_transfers: bool,
+    /// Allow MCP run_command to elevate with sudo or run as another user
+    /// (#614). Off unless the user opts in: elevation turns an agent's
+    /// mistake into a system-wide one.
+    #[serde(default)]
+    pub mcp_allow_sudo: bool,
+    /// Stored inverted so a missing key — every config written before #614 —
+    /// keeps the MCP audit log on.
+    #[serde(default)]
+    pub mcp_audit_disabled: bool,
     /// One-time default-layout migration marker (#new-user-defaults). 0 = config
     /// predates the migration. `migrate_defaults` bumps it to `DEFAULTS_REV` after
     /// pushing the new look (default wallpaper / welcome-as-sidebar / right-docked
