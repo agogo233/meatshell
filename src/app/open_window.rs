@@ -193,6 +193,9 @@ pub(crate) fn open_window(
         proc_win.on_close_window(move || {
             if let Some(main) = main_weak.upgrade() {
                 main.set_process_window_open(false);
+                // Revert the active session to the lightweight sampler now that
+                // no process window is consuming the detailed list.
+                main.invoke_refresh_sidebar();
             }
             if let Some(w) = weak.upgrade() {
                 let _ = w.hide();
@@ -2619,8 +2622,15 @@ pub(crate) fn open_window(
         let mirror_pm = dock_panels_model.clone();
         let mirror_dm = dock_dividers_model.clone();
         let mirror_da = da_size.clone();
+        // Which active tab currently has the detailed process sampler enabled.
+        // Kept per window so switching tabs restores the lightweight sample on
+        // the tab being left behind.
+        let detailed_process_tab: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let detailed = detailed_process_tab.clone();
+        let detail_handles = handles.clone();
         window.on_refresh_sidebar(move || {
             if let Some(w) = weak.upgrade() {
+                sync_process_detail(&w, &detail_handles, &detailed);
                 refresh_sidebar(&w, &statuses, &local, &net);
                 // The docked SFTP panel follows the active tab: mirror that
                 // tab's state, then re-run the dock geometry so an SFTP-backed
@@ -2628,6 +2638,20 @@ pub(crate) fn open_window(
                 // Cheap: refresh_dock diffs rows and skips no-op frames.
                 sync_active_sftp_to_root(&w, &mirror_terminals);
                 refresh_dock(&w, &mirror_stacks, &mirror_pm, &mirror_dm, mirror_da.get());
+            }
+        });
+    }
+
+    // Process-window search: mirror the query into the main window (whose
+    // proc-list model is shared and rebuilt on the sampler tick) and re-filter
+    // the current sample immediately so typing has no 2-second lag.
+    {
+        let main_weak = window.as_weak();
+        let statuses = tab_statuses.clone();
+        proc_win.on_search_changed(move |query: SharedString| {
+            if let Some(main) = main_weak.upgrade() {
+                main.set_proc_search(query);
+                refresh_process_model(&main, &statuses);
             }
         });
     }
@@ -2687,6 +2711,9 @@ pub(crate) fn open_window(
             }
             if let Some(e) = editor_weak.upgrade() {
                 sync_editor_theme(&w, &e);
+                if e.get_editor_open() {
+                    editor_syntax::refresh(&e, e.get_editor_content().as_str());
+                }
             }
             let pref = if next_dark { "dark" } else { "light" };
             {
