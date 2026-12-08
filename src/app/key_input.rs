@@ -165,6 +165,13 @@ pub(crate) fn wire_key_input(
     // Indexing `$PATH` means one `read_dir` pass over every entry in it. Do it
     // off the UI thread so the first keystroke in the command bar is not the
     // one that pays for it (#583).
+    //
+    // This is the *only* place allowed to take the blocking scan: every UI path
+    // (the terminal's completion popup and the command-bar dropdown) reads the
+    // index through `command_names_if_ready` and waits for this thread. A
+    // blocking `read_dir` on the Slint thread used to freeze the whole terminal
+    // for as long as a slow `$PATH` entry took, right after a session connected
+    // — reported as the serial line no longer answering Enter (#619).
     std::thread::spawn(command_names);
     {
         let store_rc = store.clone();
@@ -587,7 +594,87 @@ pub(crate) fn wire_key_input(
             // pressing Enter re-spawns the shell + SFTP workers in the SAME tab
             // with a fresh screen instead of forcing the user to open a new one.
             if key.as_str() == "\n" && !ctrl && !alt {
-                if reconnect_tab_in_place(tab_id.as_str(), &ctx) {
+                let dead_session = {
+                    let statuses = ctx.tab_statuses.lock().unwrap();
+                    statuses
+                        .get(tab_id.as_str())
+                        .filter(|st| st.state == 2)
+                        .map(|st| st.session_id.clone())
+                };
+                if let Some(session_id) = dead_session {
+                    let Some(session) = store.borrow().get(&session_id).cloned() else {
+                        return;
+                    };
+                    // Drop the dead shell/SFTP handles for this tab. Tell the
+                    // worker to stop instead of only dropping the sender: for a
+                    // serial tab that closes the COM port deterministically
+                    // *before* the replacement is spawned below, so the reopen
+                    // cannot fail with "port busy" and leave every later Enter
+                    // press retrying a reconnect that can never succeed (#619).
+                    if let Some(handle) = ctx.handles.borrow_mut().remove(tab_id.as_str()) {
+                        handle.close();
+                    }
+                    if let Some(h) =
+                        ctx.sftp_handles.lock().unwrap().remove(tab_id.as_str())
+                    {
+                        h.close();
+                    }
+                    // Fresh screen: new parser, cleared history/selection.
+                    {
+                        if let Some(h) = term_buf(&ctx.bufs, tab_id.as_str()) {
+                            let mut b = h.lock().unwrap();
+
+                            let is_alt = b.parser.screen().alternate_screen();
+
+                            if is_alt {
+                                b.ingest("\x1b[?1049l".to_string().as_bytes());
+                            }
+
+                            let (rows, cols) = b.parser.screen().dims();
+                            let cursor_row = b.parser.screen().cursor_position().0;
+
+                            let curr: Vec<crate::terminal::Line> = {
+                                let s = b.parser.screen();
+                                (0..rows).map(|r| crate::terminal::build_row(s, r, cols)).collect()
+                            };
+
+                            let k = cursor_row as usize;
+                            for line in curr.iter().take(k) {
+                                b.history.push_back(crate::terminal::HistLine::from(line));
+                            }
+                            while b.history.len() > crate::terminal::MAX_HISTORY {
+                                b.history.pop_front();
+                            }
+                            b.view_offset = 0;
+
+                            b.prev = Vec::new();
+                            b.displayed_text = Vec::new();
+                            b.csi_state = CsiState::Normal;
+                            b.csi_pending = Vec::new();
+                            b.charset = crate::terminal::CharsetTracker::default();
+                            b.mouse_tracked = false;
+
+                            b.parser = crate::terminal::vt_parser(rows, cols, 5000);
+
+                            if let Some(log) = b.session_log.as_mut() {
+                                log.note("reconnecting");
+                            }
+                        }
+                    }
+                    if let Some(st) =
+                        ctx.tab_statuses.lock().unwrap().get_mut(tab_id.as_str())
+                    {
+                        st.state = 0;
+                    }
+                    // Fresh session: the first OSC 7 after reconnect follows.
+                    ctx.sftp_last_cwd.lock().unwrap().remove(tab_id.as_str());
+                    if let Some(w) = ctx.weak.upgrade() {
+                        set_terminal_row(&w, tab_id.as_str(), |t| {
+                            t.status =
+                                crate::i18n::t("重连中...", "Reconnecting...").into();
+                        });
+                    }
+                    start_session_in_tab(tab_id.as_str(), session, &ctx);
                     return;
                 }
             }
@@ -1822,36 +1909,21 @@ pub(crate) fn wire_key_input(
                 let tid = tab_id.to_string();
                 let mut cleared = false;
                 let Some(bytes) = term_buf(&bufs_mouse, &tid).map(|h| {
-                    let mut buf = lock_or_recover(&h);
-                    let (rows, cols) = buf.parser.screen().dims();
-                    if buf.mouse_tracked {
-                        // Plain left click forwarded to a mouse-tracking app:
-                        // deselect locally, matching how a click clears the
-                        // selection in a normal terminal.
-                        if kind == 0 && buf.selection_has_extent() {
-                            buf.sel_anchor = None;
-                            buf.sel_focus = None;
-                            buf.sel_ranges.clear();
-                            cleared = true;
-                        }
-                        let encoding = buf.parser.screen().mouse_protocol_encoding();
-                        let (btn, release) = match kind {
-                            1 => (button as u8, true), // release
-                            2 => (35, false),          // drag motion with button held
-                            _ => (button as u8, false), // press
-                        };
-                        Some(encode_mouse_event(
-                            btn,
-                            release,
-                            col,
-                            row,
-                            cols,
-                            rows,
-                            encoding,
-                        ))
-                    } else {
-                        None
+                    let buf = h.lock().unwrap();
+                    let screen = buf.parser.screen();
+                    let (rows, cols) = screen.dims();
+                    if !buf.mouse_tracked {
+                        return None;
+
                     }
+                    // A left drag is 32, not 35 (motion without a button),
+                    // and motion only goes out in ?1002 / ?1003 (#615).
+                    let (btn, release) =
+                        mouse_report_code(kind, button, screen.mouse_protocol_mode())?;
+                    let encoding = screen.mouse_protocol_encoding();
+                    Some(encode_mouse_event(
+                        btn, release, col, row, cols, rows, encoding,
+                    ))
                 }) else {
                     return false;
                 };

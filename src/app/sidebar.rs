@@ -8,6 +8,35 @@ pub(super) fn sidebar_updates_visible(win: &AppWindow) -> bool {
     dynamic_sidebar_visible(win.get_dynamic_ui_active(), win.get_sidebar_collapsed())
 }
 
+/// Tell the active tab's session whether the detailed process sampler is needed.
+/// Only the process window consumes ports/extra rows, so everything else stays
+/// on the original lightweight `ps` sample. Idempotent: `detailed` remembers the
+/// tab that currently has the sampler enabled.
+fn sync_process_detail(
+    win: &AppWindow,
+    handles: &Rc<RefCell<HashMap<String, SessionHandle>>>,
+    detailed: &Rc<RefCell<Option<String>>>,
+) {
+    let desired = win
+        .get_process_window_open()
+        .then(|| win.get_active_tab_id().to_string());
+    let mut previous = detailed.borrow_mut();
+    if previous.as_deref() == desired.as_deref() {
+        return;
+    }
+    if let Some(prev) = previous.take() {
+        if let Some(handle) = handles.borrow().get(&prev) {
+            handle.set_process_detail(false);
+        }
+    }
+    if let Some(active) = desired.as_ref() {
+        if let Some(handle) = handles.borrow().get(active) {
+            handle.set_process_detail(true);
+        }
+    }
+    *previous = desired;
+}
+
 pub(super) fn refresh_process_model(win: &AppWindow, statuses: &TabStatuses) {
     // The detached process window can be focused while the main window is not,
     // so its own open state—not main-window activity—controls live updates.
@@ -15,12 +44,13 @@ pub(super) fn refresh_process_model(win: &AppWindow, statuses: &TabStatuses) {
         return;
     }
     let active = win.get_active_tab_id().to_string();
+    let query = win.get_proc_search().to_string();
     let rows = statuses
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&active)
         .filter(|status| status.state == 1)
-        .map(|status| proc_rows(&status.procs, &status.user, &active))
+        .map(|status| proc_rows(&status.procs, &status.user, &active, &query))
         .unwrap_or_default();
     if let Some(model) = win
         .get_proc_list()
@@ -122,7 +152,8 @@ pub(super) fn refresh_sidebar(
             .as_any()
             .downcast_ref::<VecModel<ProcRow>>()
         {
-            vm.set_vec(proc_rows(procs, current_user, tab_id));
+            let query = win.get_proc_search().to_string();
+            vm.set_vec(proc_rows(procs, current_user, tab_id, &query));
         }
     };
     let set_system_models = |win: &AppWindow,
@@ -435,3 +466,130 @@ pub(super) fn refresh_sidebar(
         }
     }
 }
+<<<<<<< HEAD
+=======
+
+/// Sidebar refresh on tab change, language switch and theme toggle.
+pub(super) fn wire_sidebar_refresh_and_theme(
+    ctx: &WinCtx,
+    tabs_model: &Rc<VecModel<TabInfo>>,
+    tab_statuses: &TabStatuses,
+    local_snap: &LocalSnap,
+    local_net_hist: &NetHist,
+) {
+    let WinCtx {
+        store,
+        registry,
+        bufs,
+        handles,
+        window,
+        proc_win,
+        editor_win,
+        ..
+    } = ctx;
+    // Which active tab currently has the detailed process sampler enabled. Kept
+    // per window so switching tabs restores the lightweight sample on the tab
+    // being left behind.
+    let detailed_process_tab: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    // Recompute the sidebar whenever the active tab changes (fired from Slint's
+    // `changed active-tab-id`).
+    {
+        let weak = window.as_weak();
+        let statuses = tab_statuses.clone();
+        let local = local_snap.clone();
+        let net = local_net_hist.clone();
+        let handles = handles.clone();
+        let detailed = detailed_process_tab.clone();
+        window.on_refresh_sidebar(move || {
+            if let Some(w) = weak.upgrade() {
+                sync_process_detail(&w, &handles, &detailed);
+                refresh_sidebar(&w, &statuses, &local, &net);
+            }
+        });
+    }
+
+    // Process-window search: mirror the query into the main window (whose
+    // proc-list model is shared and rebuilt on the sampler tick) and re-filter
+    // the current sample immediately so typing has no 2-second lag.
+    {
+        let main_weak = window.as_weak();
+        let statuses = tab_statuses.clone();
+        proc_win.on_search_changed(move |query: SharedString| {
+            if let Some(main) = main_weak.upgrade() {
+                main.set_proc_search(query);
+                refresh_process_model(&main, &statuses);
+            }
+        });
+    }
+
+    // Switch UI language at runtime.  Static `@tr(...)` text updates live via
+    // select_bundled_translation; we additionally refresh the Rust-driven
+    // dynamic strings (sidebar status + the welcome tab title).
+    {
+        let weak = window.as_weak();
+        let store = store.clone();
+        let tabs_model = tabs_model.clone();
+        let registry = registry.clone();
+        window.on_set_language(move |code| {
+            crate::i18n::set_language(&code.to_string());
+            {
+                let mut s = store.borrow_mut();
+                s.set_language(crate::i18n::current_code().to_string());
+                let _ = s.save();
+            }
+            registry.broadcast_config_changed();
+            // Re-translate the welcome tab's dynamic title.
+            for i in 0..tabs_model.row_count() {
+                if let Some(mut row) = tabs_model.row_data(i) {
+                    if row.id.as_str() == "welcome" {
+                        row.title_len = tab_title_len(&t("新标签页", "New tab"));
+                        row.title = t("新标签页", "New tab").into();
+                        tabs_model.set_row_data(i, row);
+                    }
+                }
+            }
+            if let Some(w) = weak.upgrade() {
+                w.set_lang_en(crate::i18n::is_en());
+                w.invoke_refresh_sidebar();
+            }
+        });
+    }
+
+    // Theme toggle: flip dark ↔ light, persist the preference, and re-render
+    // every open terminal with the new ANSI palette so historical output is
+    // also recoloured (not just new output).
+    {
+        let weak = window.as_weak();
+        let store = store.clone();
+        let bufs_theme = bufs.clone();
+        let proc_weak = proc_win.as_weak();
+        let editor_weak = editor_win.as_weak();
+        let registry = registry.clone();
+        window.on_toggle_theme(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let next_dark = !w.get_dark_mode();
+            // Flip theme + every terminal buffer + re-render (shared with wallpaper).
+            apply_dark_mode(&w, &bufs_theme, next_dark);
+            // Mirror the flip onto the detached process window (its Theme global
+            // is a separate instance) so an open process window follows.
+            if let Some(p) = proc_weak.upgrade() {
+                sync_proc_theme(&w, &p);
+            }
+            if let Some(editor) = editor_weak.upgrade() {
+                sync_editor_theme(&w, &editor);
+                if editor.get_editor_open() {
+                    let content = editor.get_editor_content();
+                    editor_syntax::refresh(&editor, content.as_str());
+                }
+            }
+            let pref = if next_dark { "dark" } else { "light" };
+            {
+                let mut s = store.borrow_mut();
+                s.set_theme_pref(pref.to_string());
+                let _ = s.save();
+            }
+            registry.broadcast_config_changed();
+        });
+    }
+}
+>>>>>>> upstream/main
