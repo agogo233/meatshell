@@ -12,7 +12,7 @@ pub(super) fn sidebar_updates_visible(win: &AppWindow) -> bool {
 /// Only the process window consumes ports/extra rows, so everything else stays
 /// on the original lightweight `ps` sample. Idempotent: `detailed` remembers the
 /// tab that currently has the sampler enabled.
-fn sync_process_detail(
+pub(crate) fn sync_process_detail(
     win: &AppWindow,
     handles: &Rc<RefCell<HashMap<String, SessionHandle>>>,
     detailed: &Rc<RefCell<Option<String>>>,
@@ -37,7 +37,7 @@ fn sync_process_detail(
     *previous = desired;
 }
 
-pub(super) fn refresh_process_model(win: &AppWindow, statuses: &TabStatuses) {
+pub(crate) fn refresh_process_model(win: &AppWindow, statuses: &TabStatuses) {
     // The detached process window can be focused while the main window is not,
     // so its own open state—not main-window activity—controls live updates.
     if !win.get_process_window_open() {

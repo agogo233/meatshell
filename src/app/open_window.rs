@@ -2630,7 +2630,7 @@ pub(crate) fn open_window(
         let detail_handles = handles.clone();
         window.on_refresh_sidebar(move || {
             if let Some(w) = weak.upgrade() {
-                sync_process_detail(&w, &detail_handles, &detailed);
+                sidebar::sync_process_detail(&w, &detail_handles, &detailed);
                 refresh_sidebar(&w, &statuses, &local, &net);
                 // The docked SFTP panel follows the active tab: mirror that
                 // tab's state, then re-run the dock geometry so an SFTP-backed
