@@ -104,6 +104,7 @@ fn default_rdp_height() -> u16 {
 fn default_rdp_cert_policy() -> String { "ignore".into() }
 fn default_rdp_network() -> String { "auto".into() }
 fn default_rdp_clipboard() -> bool { true }
+fn default_rdp_gfx() -> bool { true }
 
 /// Per-session override of the global session-log setting (#265).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -323,7 +324,7 @@ pub struct Session {
     pub rdp_sound: bool,
     #[serde(default = "default_rdp_clipboard")]
     pub rdp_clipboard: bool,
-    #[serde(default)]
+    #[serde(default = "default_rdp_gfx")]
     pub rdp_gfx: bool,
     /// One FreeRDP argument or supported bilingual alias per line.
     #[serde(default)]
@@ -610,7 +611,7 @@ impl Session {
             rdp_network: default_rdp_network(),
             rdp_sound: false,
             rdp_clipboard: true,
-            rdp_gfx: false,
+            rdp_gfx: default_rdp_gfx(),
             rdp_extra_args: String::new(),
             encoding: default_encoding(),
             vt100_drawing: default_vt100_drawing(),

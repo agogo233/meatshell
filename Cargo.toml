@@ -156,6 +156,9 @@ ironrdp-connector = "0.12"
 # staying at whatever resolution the connection was opened with.
 ironrdp-displaycontrol = "0.10"
 ironrdp-dvc = "0.10"
+# EGFX 图形管线（MS-RDPEGFX）：GFX 开启时解码 RDPGFX 动态通道。
+# 已被 ironrdp-session 拉入依赖树，这里显式声明以便直接使用其客户端类型。
+ironrdp-egfx = "0.5"
 ironrdp-graphics = "0.11"
 ironrdp-pdu = "0.11"
 ironrdp-session = "0.13"

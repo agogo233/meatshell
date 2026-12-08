@@ -185,7 +185,7 @@ pub(crate) fn wire_session_callbacks(
             w.set_dialog_rdp_network("auto".into());
             w.set_dialog_rdp_sound(false);
             w.set_dialog_rdp_clipboard(true);
-            w.set_dialog_rdp_gfx(false);
+            w.set_dialog_rdp_gfx(true);
             w.set_dialog_rdp_extra_args("".into());
             w.set_dialog_rdp_show_advanced(false);
             w.set_dialog_encoding("UTF-8".into());

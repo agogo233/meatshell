@@ -54,14 +54,14 @@ const RESIZE_GIVE_UP: std::time::Duration = std::time::Duration::from_secs(5);
 /// the end of one repaint, and publishing it immediately lets the frame rate
 /// follow the server instead of a client-side clock. This only stops one burst
 /// from being announced twice before the reader has moved on.
-const FRAME_MIN_GAP: std::time::Duration = std::time::Duration::from_millis(4);
+const FRAME_MIN_GAP: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// A frame normally waits for the end of the burst it belongs to. Past this age
 /// it goes out anyway: a stream that never pauses (video, a progress bar in a
-/// loop) would otherwise hold the picture until the traffic stopped. One frame
-/// at 60 Hz is the budget — a continuous stream must not be capped at the
-/// leisurely rate of the safety valve.
-const FRAME_MAX_HOLD: std::time::Duration = std::time::Duration::from_millis(16);
+/// loop) would otherwise hold the picture until the traffic stopped. Half a
+/// frame at 60 Hz is the budget — a continuous stream must not be capped at
+/// the leisurely rate of the safety valve.
+const FRAME_MAX_HOLD: std::time::Duration = std::time::Duration::from_millis(8);
 
 /// Everything needed to open a session.
 pub(crate) struct Config {
@@ -72,6 +72,9 @@ pub(crate) struct Config {
     pub(crate) password: String,
     pub(crate) width: u16,
     pub(crate) height: u16,
+    /// Whether to negotiate the EGFX dynamic channel for GFX codecs (RFX,
+    /// ClearCodec, …) instead of legacy bitmap updates.
+    pub(crate) gfx: bool,
 }
 
 /// The decoded desktop, shared between the worker (writing) and the UI (reading
@@ -351,7 +354,11 @@ fn session_loop(
                 .process_fastpath_input(&mut image, &events)
                 .map_err(|error| format!("{}: {error}", t("无法发送输入", "cannot send input")))?;
             write_frames(outputs, &mut framed, meter)?;
-            if copy_damage(&mut stage, &image, frame) && pending.is_none() {
+            let (painted, resized) = copy_damage(&mut stage, &mut image, frame);
+            if let Some((width, height)) = resized {
+                on_event(Event::Resized { width, height });
+            }
+            if painted && pending.is_none() {
                 pending = Some(std::time::Instant::now());
             }
         }
@@ -489,7 +496,11 @@ fn session_loop(
                 _ => {}
             }
         }
-        if copy_damage(&mut stage, &image, frame) && pending.is_none() {
+        let (painted, resized) = copy_damage(&mut stage, &mut image, frame);
+        if let Some((width, height)) = resized {
+            on_event(Event::Resized { width, height });
+        }
+        if painted && pending.is_none() {
             pending = Some(std::time::Instant::now());
         }
 
@@ -552,6 +563,14 @@ fn resize_image(image: &mut DecodedImage, frame: &Mutex<Frame>, width: u16, heig
         width,
         height,
     );
+    resize_frame(frame, width, height);
+}
+
+/// Resize only the shared frame, leaving the session image alone. Used when the
+/// image has already been resized by the graphics pipeline (a GFX
+/// `ResetGraphics`), so rebuilding it here would throw away freshly painted
+/// pixels; all that is stale then is the frame the UI is still holding.
+fn resize_frame(frame: &Mutex<Frame>, width: u16, height: u16) {
     let Ok(mut frame) = frame.lock() else {
         return;
     };
@@ -739,23 +758,40 @@ fn write_error(error: std::io::Error) -> String {
     format!("{}: {error}", t("无法写入远程连接", "cannot write to the connection"))
 }
 
-/// Refresh the shared buffer for whatever the last call changed.
-fn copy_damage(stage: &mut ActiveStage, image: &DecodedImage, frame: &Mutex<Frame>) -> bool {
+/// Refresh the shared buffer for whatever the last call changed. Returns
+/// `(painted, resized)`: the latter is set when the image size changed underneath
+/// us, which the tab has to hear about so it scales the new frame correctly.
+fn copy_damage(
+    stage: &mut ActiveStage,
+    image: &mut DecodedImage,
+    frame: &Mutex<Frame>,
+) -> (bool, Option<(u16, u16)>) {
+    // A GFX ResetGraphics resizes the image without the connection sequence a
+    // bitmap resize goes through. Bring the frame along first: otherwise every
+    // damage region below would fail the size check and the picture would freeze.
+    let resized = frame
+        .lock()
+        .is_ok_and(|f| (f.width, f.height) != (image.width(), image.height()));
+    let resized = if resized {
+        let size = (image.width(), image.height());
+        resize_frame(frame, size.0, size.1);
+        Some(size)
+    } else {
+        None
+    };
+
     let damaged = stage.take_damage_regions();
     if damaged.is_empty() {
-        return false;
+        return (false, resized);
     }
     let Ok(mut frame) = frame.lock() else {
-        return false;
+        return (false, resized);
     };
-    if frame.width != image.width() || frame.height != image.height() {
-        return false;
-    }
     for rect in &damaged {
         blit(image, rect, &mut frame.pixels);
     }
     frame.seq = frame.seq.wrapping_add(1);
-    true
+    (true, resized)
 }
 
 /// Copy one damaged rectangle out of the session image into the RGBA buffer.
@@ -776,6 +812,12 @@ fn blit(image: &DecodedImage, rect: &InclusiveRectangle, out: &mut [u8]) {
         out[to..to + row].copy_from_slice(&image.data()[from..from + row]);
     }
 }
+
+/// Passive EGFX handler: `ActiveStage` composites decoded frames into the
+/// session image itself, so the only thing needed here is the capability sets
+/// the client advertises during negotiation.
+struct GfxHandler;
+impl ironrdp_egfx::client::GraphicsPipelineHandler for GfxHandler {}
 
 fn connector_config(config: &Config) -> ironrdp_connector::Config {
     ironrdp_connector::Config {
@@ -841,7 +883,7 @@ fn connector_config(config: &Config) -> ironrdp_connector::Config {
         enable_server_pointer: true,
         pointer_software_rendering: true,
         multitransport_flags: None,
-        support_dyn_vc_gfx_protocol: false,
+        support_dyn_vc_gfx_protocol: config.gfx,
     }
 }
 
@@ -888,6 +930,17 @@ fn handshake(config: &Config) -> Result<(ConnectionResult, Upgraded), String> {
     // multiplexer, which has to be registered as a static channel of its own.
     let dynamic = DrdynvcClient::new()
         .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+    // GFX frames arrive on the graphics DVC. Registering the pipeline lets
+    // `ActiveStage` decode and composite them into the same image; without it
+    // the server would have no player to negotiate EGFX with.
+    let dynamic = if config.gfx {
+        dynamic.with_dynamic_channel(ironrdp_egfx::client::GraphicsPipelineClient::new(
+            Box::new(GfxHandler),
+            None,
+        ))
+    } else {
+        dynamic
+    };
     let mut connector = ClientConnector::new(connector_config(config), client_addr)
         .with_static_channel(dynamic);
     let should_upgrade = ironrdp_blocking::connect_begin(&mut framed, &mut connector)
@@ -1094,6 +1147,60 @@ mod tests {
             pixels,
             seq: 1,
         })
+    }
+
+    fn stage() -> ActiveStage {
+        ActiveStageBuilder {
+            static_channels: Default::default(),
+            user_channel_id: 0,
+            io_channel_id: 0,
+            message_channel_id: None,
+            share_id: 0,
+            compression_type: None,
+            enable_server_pointer: false,
+            pointer_software_rendering: false,
+        }
+        .build()
+    }
+
+    /// The tab's GFX checkbox is the only switch for EGFX negotiation: an
+    /// opt-out must still speak plain bitmaps, and an opt-in must offer the
+    /// graphics channel so the server can pick a GFX codec (RFX / ClearCodec).
+    #[test]
+    fn gfx_option_drives_egfx_negotiation() {
+        let base = Config {
+            host: "host".into(),
+            port: 3389,
+            user: "user".into(),
+            domain: String::new(),
+            password: "password".into(),
+            width: 800,
+            height: 600,
+            gfx: false,
+        };
+        assert!(!connector_config(&base).support_dyn_vc_gfx_protocol);
+        assert!(
+            connector_config(&Config { gfx: true, ..base }).support_dyn_vc_gfx_protocol
+        );
+    }
+
+    /// A GFX ResetGraphics resizes the image without a connection sequence.
+    /// The shared frame has to follow, or every later damage region would be
+    /// dropped for a size mismatch and the visible desktop would freeze.
+    #[test]
+    fn a_resized_image_brings_the_frame_along() {
+        let frame = frame_of(4, 2, [0x11, 0x22, 0x33, 0xff]);
+        let mut image = DecodedImage::new(
+            ironrdp_graphics::image_processing::PixelFormat::RgbA32,
+            8,
+            3,
+        );
+        let (painted, resized) = copy_damage(&mut stage(), &mut image, &frame);
+        assert_eq!(resized, Some((8, 3)));
+        assert!(!painted, "there was no damage, only a geometry change");
+        let frame = frame.lock().unwrap();
+        assert_eq!((frame.width, frame.height), (8, 3));
+        assert_eq!(frame.pixels.len(), 8 * 3 * 4);
     }
 
     /// A switched resolution must carry the picture across, not clear it: the

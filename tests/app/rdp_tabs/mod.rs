@@ -81,6 +81,17 @@ fn session(host: &str) -> Session {
     session
 }
 
+/// The GFX checkbox used to be a no-op for the in-app client: the built-in
+/// config never read it. Both states must now reach the connector.
+#[test]
+fn live_config_carries_the_gfx_choice() {
+    let mut target = session("10.0.0.5");
+    target.rdp_gfx = true;
+    assert!(rdp_tabs::live_config(&target, None).unwrap().gfx);
+    target.rdp_gfx = false;
+    assert!(!rdp_tabs::live_config(&target, None).unwrap().gfx);
+}
+
 /// No client could be started: the card says so, the strip dot goes amber, and
 /// nothing pretends a desktop is running.
 #[test]

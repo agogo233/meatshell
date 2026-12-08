@@ -20,6 +20,7 @@ slint::slint! {
         in property <RdpTabState> info;
         in-out property <int> reconnects: 0;
         in-out property <int> disconnects: 0;
+        in-out property <int> externals: 0;
         // What reached the client: a hover move is easy to lose on the way.
         in-out property <int> moves: 0;
         in-out property <int> last-x: -1;
@@ -31,6 +32,7 @@ slint::slint! {
             info: root.info;
             reconnect => { root.reconnects += 1; }
             disconnect => { root.disconnects += 1; }
+            open-external => { root.externals += 1; }
             pointer-moved(x, y, _buttons) => {
                 root.moves += 1;
                 root.last-x = x;
@@ -290,6 +292,41 @@ fn a_live_session_paints_the_desktop_in_the_tab() {
     assert_ne!(at(W - 2, mid_y), (0x00, 0x00, 0x00), "the right edge is a black bar");
     assert_ne!(at(mid_x, 1), (0x00, 0x00, 0x00), "the top edge is a black bar");
     assert_ne!(at(mid_x, H - 2), (0x00, 0x00, 0x00), "the bottom edge is a black bar");
+}
+
+/// A running desktop used to offer no way out: the system-client button only
+/// existed on the stopped card. The overlay in the live view must hand the tab
+/// over without the click also reaching the remote desktop underneath it.
+#[test]
+fn a_live_desktop_offers_a_system_client_hand_off() {
+    let (window, ui) = fixture(state(0, "Remote desktop running", ""));
+    let mut info = state(0, "Remote desktop running", "");
+    info.screen = fake_desktop(1000, 700);
+    info.live = true;
+    info.remote_width = 1000;
+    info.remote_height = 700;
+    ui.set_info(info);
+    render(&window);
+
+    let click = |x: f32, y: f32| {
+        window.dispatch_event(slint::platform::WindowEvent::PointerPressed {
+            position: slint::LogicalPosition::new(x, y),
+            button: slint::platform::PointerEventButton::Left,
+        });
+        window.dispatch_event(slint::platform::WindowEvent::PointerReleased {
+            position: slint::LogicalPosition::new(x, y),
+            button: slint::platform::PointerEventButton::Left,
+        });
+    };
+
+    click(300.0, 200.0);
+    assert_eq!(ui.get_presses(), 1, "the desktop did not get the click elsewhere");
+    assert_eq!(ui.get_externals(), 0, "a desktop click handed the tab over");
+
+    // The overlay sits at x: 580..748, y: 12..42 in this 760x460 pane.
+    click(664.0, 27.0);
+    assert_eq!(ui.get_externals(), 1, "the overlay was not clickable");
+    assert_eq!(ui.get_presses(), 1, "the overlay click also went to the desktop");
 }
 
 /// Whatever shape the pane has, the desktop fills it — no bars, in any

@@ -1030,7 +1030,10 @@ pub(super) fn end_row(row: &mut RdpTabState) -> bool {
 }
 
 /// The session settings the in-app client needs.
-fn live_config(session: &Session, pane: Option<(u16, u16)>) -> Result<rdp_live::Config, String> {
+pub(super) fn live_config(
+    session: &Session,
+    pane: Option<(u16, u16)>,
+) -> Result<rdp_live::Config, String> {
     let host = session.host.trim();
     if host.is_empty() {
         return Err(t("主机地址为空", "host is empty").to_string());
@@ -1057,12 +1060,18 @@ fn live_config(session: &Session, pane: Option<(u16, u16)>) -> Result<rdp_live::
         height: pane
             .map_or(session.rdp_height, |(_, height)| height)
             .max(crate::rdp::MIN_DESKTOP_SIDE),
+        gfx: session.rdp_gfx,
     })
 }
 
 /// Open the session in the system client instead — the desktop then lives in
 /// that client's own window, which is why this is opt-in.
 fn open_external(win: &AppWindow, host: &Arc<Mutex<RdpHost>>, tab_id: &str) {
+    // The in-app session and the system client cannot own the same desktop:
+    // single-session servers would log one of them off. Hand the tab over.
+    if lock(host).live.contains_key(tab_id) {
+        disconnect(win, host, tab_id);
+    }
     let Some(session) = lock(host).sessions.get(tab_id).cloned() else {
         return;
     };

@@ -234,6 +234,42 @@ export component RdpView inherits Rectangle {
                 }
             }
         }
+
+        // Escape hatch while the desktop is running: the system client brings
+        // its own clipboard redirection and codecs. Declared after the input
+        // layers so it sits above them, and it never takes keyboard focus.
+        Rectangle {
+            x: parent.width - self.width - 12px;
+            y: 12px;
+            width: 168px;
+            height: 30px;
+            border-radius: Theme.radius-sm;
+            background: escape-touch.has-hover ? #000000cc : #00000080;
+            HorizontalLayout {
+                spacing: 6px;
+                padding-left: 8px;
+                padding-right: 8px;
+                alignment: center;
+                Text {
+                    text: "\u{E576}";   // Material "launch"
+                    font-family: "Material Icons";
+                    font-size: 15px;
+                    color: #ffffff;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: @tr("Open in system client");
+                    font-size: Theme.fs-xs;
+                    color: #ffffff;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            escape-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.open-external(); }
+            }
+        }
     }
 
     // ── The card ───────────────────────────────────────────────────────────

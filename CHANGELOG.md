@@ -8,6 +8,15 @@ All notable changes are documented here. 本文件记录所有重要变更。
 - **修复 Windows 置顶窗口下文件选择框被主窗口挡住（#450）。** 窗口设为“总是置顶”后，点“浏览”等按钮弹出的原生文件/文件夹选择框会藏在主窗口后面，看起来像点了没反应。现在所有原生选择框都作为主窗口的子窗口（父句柄经 `DialogOwner` 传递），置顶时也能浮在窗口之上；非 Windows 平台保持原有行为不变。
 - **File pickers now stay above a pinned window on Windows (#450).** With the window set to "always on top", the native file / folder picker opened by "Browse" and similar buttons used to appear hidden behind the main window, so clicking looked like nothing happened. Every native picker is now opened as a child of the owning window (the parent HWND is passed through `DialogOwner`), so it floats above the window even when pinned. Non-Windows behaviour is unchanged.
 
+- **内置 RDP 的「图形加速」开关终于生效，并默认开启。** 会话设置里的 GFX 选项过去只作用于外部 mstsc / FreeRDP 客户端，标签页内的远程桌面一直固定使用老式位图更新，高分屏下带宽和解码开销都很高，看起来很卡。现在该选项会透传到内置客户端：开启后协商 EGFX 图形通道，由 IronRDP 用 RFX / ClearCodec 等 GFX 编码解码并合成画面（不支持 GFX 的服务器如 xrdp 会自动回退到原路径）；新会话默认勾选，旧会话中未显式关闭过的也会开启，曾手动取消勾选的保持不变。若旧会话的「额外参数」里手写过 `/gfx`，请删掉这一行——它现在与勾选框重复，保存时会提示冲突。
+- **The in-app RDP "Graphics acceleration" toggle now actually works, and is on by default.** The GFX checkbox used to affect only the external mstsc / FreeRDP clients: the desktop rendered inside a tab always used legacy bitmap updates, costing far more bandwidth and decode time on high-resolution displays. The option now reaches the built-in client: enabling it negotiates the EGFX channel so IronRDP decodes and composites GFX-coded frames (RFX / ClearCodec and similar; servers without GFX support, such as xrdp, fall back to the old path automatically). New sessions start with it enabled; existing sessions that never explicitly turned it off are upgraded, while a stored opt-out is respected. If an older session has a hand-written `/gfx` line in "Extra arguments", remove it — it now duplicates the checkbox and saving will report a conflict.
+
+- **远程桌面画面跟手性提升。** 连续变化的画面（视频、滚动、进度条）不再最多等 16ms 才推送一帧，等待上限缩短到 8ms，单帧显示延迟减半；服务器帧率不变时不会增加额外拷贝。
+- **Remote desktop frames feel more responsive.** A continuously changing picture (video, scrolling, progress bars) no longer waits up to 16 ms before a frame is pushed; the cap is now 8 ms, halving single-frame latency without adding copies when the server's frame rate is unchanged.
+
+- **运行中的远程桌面也能一键切换到系统客户端。** 过去「在系统客户端中打开」按钮只在会话停止后出现，遇到内置客户端不支持的功能（例如剪贴板同步）时，必须先手动断开。现在运行中的桌面右上角常驻快捷按钮：点击会先断开标签页内的会话，再启动 mstsc / FreeRDP，避免单会话服务器上两个连接互相挤掉。
+- **A running remote desktop can now be handed to the system client in one click.** The "Open in system client" button used to appear only after a session stopped, so reaching a feature the built-in client lacks (notably clipboard redirection) meant disconnecting first. A persistent overlay button in the running desktop now hangs up the in-app session before launching mstsc / FreeRDP, so two connections cannot log each other off on single-session servers.
+
 ## [Unreleased]
 
 - **系统信息弹窗与进程窗口的外观保持一致。** 修复标题栏 logo 与「系统信息 - IP」文字未垂直居中的问题；无边框平台同样加入透明边距、圆角面板和随亮色 / 暗色主题调整的投影，右下角手柄可拖动调整窗口大小。
