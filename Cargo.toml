@@ -158,7 +158,11 @@ ironrdp-displaycontrol = "0.10"
 ironrdp-dvc = "0.10"
 # EGFX 图形管线（MS-RDPEGFX）：GFX 开启时解码 RDPGFX 动态通道。
 # 已被 ironrdp-session 拉入依赖树，这里显式声明以便直接使用其客户端类型。
-ironrdp-egfx = "0.5"
+# openh264-bundled：内置 OpenH264 源码编译（自编译，无官方专利豁免，仅自用），
+# 有解码器时 EGFX 才会广告 AVC444/AVC420，公网高延迟下的帧率质变就来自这里。
+# 汇编路径由 openh264-sys2 自带的 nasm-rs 内置汇编器编译进解码器（x86/x86_64
+# 目标；其它架构自动走纯 C），不需要系统 nasm；汇编编译失败时自动回退 C 实现。
+ironrdp-egfx = { version = "0.5", features = ["openh264-bundled"] }
 ironrdp-graphics = "0.11"
 ironrdp-pdu = "0.11"
 ironrdp-session = "0.13"

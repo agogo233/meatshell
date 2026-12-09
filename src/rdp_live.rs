@@ -815,9 +815,33 @@ fn blit(image: &DecodedImage, rect: &InclusiveRectangle, out: &mut [u8]) {
 
 /// Passive EGFX handler: `ActiveStage` composites decoded frames into the
 /// session image itself, so the only thing needed here is the capability sets
-/// the client advertises during negotiation.
+/// the client advertises during negotiation, plus a log of the set the
+/// server actually confirmed (it decides whether the session runs on H.264
+/// or on the legacy codecs).
 struct GfxHandler;
-impl ironrdp_egfx::client::GraphicsPipelineHandler for GfxHandler {}
+impl ironrdp_egfx::client::GraphicsPipelineHandler for GfxHandler {
+    fn on_capabilities_confirmed(&mut self, caps: &ironrdp_egfx::pdu::CapabilitySet) {
+        // The set the server picked decides everything after this point: AVC
+        // means H.264 frames, V8 means RFX. A public-internet session that ends
+        // up on V8 is the one that crawls, so this is the line to watch.
+        tracing::info!("rdp: graphics capability set confirmed: {caps:?}");
+    }
+}
+
+/// The H.264 (AVC444/AVC420) decoder for the graphics pipeline.
+///
+/// Bundled OpenH264 compiles in-tree, so the only failure mode is the decoder
+/// refusing to start; when that happens the pipeline falls back to the legacy
+/// codecs instead of breaking the connection.
+fn load_h264_decoder() -> Option<Box<dyn ironrdp_egfx::decode::H264Decoder>> {
+    match ironrdp_egfx::decode::OpenH264Decoder::new() {
+        Ok(decoder) => Some(Box::new(decoder)),
+        Err(error) => {
+            tracing::warn!("rdp: H.264 decoder unavailable: {error}; using legacy codecs");
+            None
+        }
+    }
+}
 
 fn connector_config(config: &Config) -> ironrdp_connector::Config {
     ironrdp_connector::Config {
@@ -934,9 +958,15 @@ fn handshake(config: &Config) -> Result<(ConnectionResult, Upgraded), String> {
     // `ActiveStage` decode and composite them into the same image; without it
     // the server would have no player to negotiate EGFX with.
     let dynamic = if config.gfx {
+        // The decoder is what lets us advertise AVC444: without it every
+        // capability set that implies H.264 is filtered out of the
+        // advertisement and the server falls back to V8 (RFX/ClearCodec),
+        // which on a public network crawls at single-digit frame rates.
+        // A decoder that fails to start still leaves us on V8, so the
+        // connection itself never depends on it.
         dynamic.with_dynamic_channel(ironrdp_egfx::client::GraphicsPipelineClient::new(
             Box::new(GfxHandler),
-            None,
+            load_h264_decoder(),
         ))
     } else {
         dynamic

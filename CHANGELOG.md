@@ -5,6 +5,12 @@ All notable changes are documented here. 本文件记录所有重要变更。
 
 ## [Unreleased]
 
+- **内置远程桌面支持 H.264（AVC）画面解码，公网连接卡顿大幅改善。** 此前内置客户端只支持 RFX / ClearCodec 等老式画面格式，公网高延迟下服务器会把帧率压到个位数，拖动、滚动都跟不上。现在随客户端内置 OpenH264 解码器，可协商并解码 H.264（AVC444 / AVC420），服务器改用视频类高压缩格式，同一网络下帧率接近系统自带的远程桌面工具。解码器初始化失败时自动回退老格式，连接本身不受影响。
+- **The built-in remote desktop now decodes H.264 (AVC) frames, fixing heavy lag over public-network connections.** The in-app client previously handled only legacy frame codecs (RFX / ClearCodec), so on a high-latency public link the server throttled to single-digit frame rates, making drags and scrolling feel sluggish. It now bundles an OpenH264 decoder and can negotiate H.264 (AVC444 / AVC420): the server switches to the compact video-style codec and the frame rate on the same link approaches the system's own remote desktop app. If the decoder cannot start, it falls back to the legacy codecs automatically and the connection itself is unaffected.
+
+- **远程桌面画面重绘合并：只显示最新帧。** 画面帧高速连发时不再逐帧排队重绘，始终显示最新一帧，高帧率下画面不再落后于操作。
+- **Remote desktop repaints are coalesced: only the newest frame is painted.** When frames arrive faster than the UI can repaint, they no longer queue up one by one; the pending repaint always shows the newest frame, so the picture keeps up with your input even at high frame rates.
+
 - **修复 Windows 置顶窗口下文件选择框被主窗口挡住（#450）。** 窗口设为“总是置顶”后，点“浏览”等按钮弹出的原生文件/文件夹选择框会藏在主窗口后面，看起来像点了没反应。现在所有原生选择框都作为主窗口的子窗口（父句柄经 `DialogOwner` 传递），置顶时也能浮在窗口之上；非 Windows 平台保持原有行为不变。
 - **File pickers now stay above a pinned window on Windows (#450).** With the window set to "always on top", the native file / folder picker opened by "Browse" and similar buttons used to appear hidden behind the main window, so clicking looked like nothing happened. Every native picker is now opened as a child of the owning window (the parent HWND is passed through `DialogOwner`), so it floats above the window even when pinned. Non-Windows behaviour is unchanged.
 

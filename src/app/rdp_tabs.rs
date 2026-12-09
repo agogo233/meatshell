@@ -12,6 +12,7 @@
 use super::*;
 use crate::rdp_live::{self, Frame, Input};
 use ironrdp_pdu::input::mouse::PointerFlags;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How far the pane may drift from the desktop before it is worth resizing:
 /// the desktop's own size moves the surrounding chrome by a few pixels, and
@@ -648,6 +649,10 @@ pub(super) fn start(win: &AppWindow, host: &Arc<Mutex<RdpHost>>, tab_id: &str) {
 
     let generation = lock(host).next_generation();
     let frame = Arc::new(Mutex::new(Frame::default()));
+    // A repaint is only ever useful for the newest frame, so keep at most one
+    // pending on the UI thread: the one that runs reads the shared buffer and
+    // whatever the worker painted in the meantime.
+    let scheduled = Arc::new(AtomicBool::new(false));
     let weak = win.as_weak();
     let sink_host = host.clone();
     let sink_tab = tab_id.to_string();
@@ -657,7 +662,13 @@ pub(super) fn start(win: &AppWindow, host: &Arc<Mutex<RdpHost>>, tab_id: &str) {
         let host = sink_host.clone();
         let tab_id = sink_tab.clone();
         let frame = sink_frame.clone();
+        let scheduled = scheduled.clone();
+        if matches!(event, rdp_live::Event::Frame) && scheduled.swap(true, Ordering::SeqCst) {
+            // A repaint is already queued; it will paint the latest frame.
+            return;
+        }
         let _ = slint::invoke_from_event_loop(move || {
+            scheduled.store(false, Ordering::SeqCst);
             let Some(win) = weak.upgrade() else { return };
             if !current_generation(&host, &tab_id, generation) {
                 return;
