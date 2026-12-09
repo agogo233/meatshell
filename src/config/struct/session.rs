@@ -222,10 +222,8 @@ pub struct Session {
     pub allow_secret_reveal: bool,
     /// Expose this session to MCP clients (#432). When false, MCP tools treat
     /// it as nonexistent and refuse routes that use it as a jump host. The CLI
-    /// is unaffected. Absent in older configs → false (fail-closed); MCP is an
-    /// opt-in surface, so a config written before this flag existed simply
-    /// stays unexposed until the user ticks it.
-    #[serde(default = "default_false")]
+    /// is unaffected. Absent in older configs → true, preserving behaviour.
+    #[serde(default = "default_true")]
     pub mcp_access: bool,
     /// Forward remote X11 connections back to a local X server for this SSH session.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -443,10 +441,6 @@ fn default_true() -> bool {
     true
 }
 
-fn default_false() -> bool {
-    false
-}
-
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -586,10 +580,10 @@ impl Session {
             jump_session_id: String::new(),
             jump_session_ids: Vec::new(),
             allow_secret_reveal: false,
-            // MCP exposure is opt-in (#432): new sessions stay hidden from MCP
-            // clients until the user ticks it, matching the fail-closed
+            // MCP exposure follows the upstream default (#432): a session is
+            // visible to MCP clients unless the user unticks it, matching the
             // serde default above.
-            mcp_access: false,
+            mcp_access: true,
             x11_forwarding_enabled: false,
             x11_display: String::new(),
             x11_xauthority: String::new(),

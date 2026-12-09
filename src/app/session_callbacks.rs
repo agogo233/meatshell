@@ -200,9 +200,10 @@ pub(crate) fn wire_session_callbacks(
             w.set_dialog_sftp_mode("".into());
             w.set_dialog_sftp_command("".into());
             w.set_dialog_allow_secret_reveal(false);
-            // MCP exposure is opt-in (#432): new sessions stay hidden from MCP
-            // clients until the user ticks it, matching the stored default.
-            w.set_dialog_allow_mcp_access(false);
+            // MCP exposure follows the upstream default (#432): a session is
+            // visible to MCP clients unless the user unticks it, matching the
+            // stored default.
+            w.set_dialog_allow_mcp_access(true);
             w.set_dialog_note("".into());
             w.set_dialog_editing(false);
             w.set_dialog_open(true);
@@ -637,9 +638,9 @@ pub(crate) fn wire_session_callbacks(
                 w.set_dialog_key_inline("".into());
                 w.set_dialog_key_inline_mode(!session.private_key_inline.is_empty());
                 w.set_dialog_test_status("".into());
-                // Backfill the MCP-exposure opt-in from the saved session: the
-                // dialog starts unchecked (fail-closed), so without this the
-                // user's existing opt-in would silently flip off on save.
+                // Backfill the MCP-exposure flag from the saved session: the
+                // dialog starts on the upstream default (visible), so without
+                // this the user's own choice would silently flip on save.
                 w.set_dialog_allow_mcp_access(session.mcp_access);
                 let (proxy_type, proxy_hostport) = split_proxy(session.proxy.as_str());
                 w.set_dialog_proxy_type(proxy_type.into());
