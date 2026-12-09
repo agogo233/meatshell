@@ -69,11 +69,12 @@ jobs:
         run: cargo build --locked
 
   full-tests:
-    # Discovery mode for the long-unrun app + UI test set; flip
-    # continue-on-error off once the reported failures are triaged.
+    # Blocking gate for the app + UI test set. The debug build is kept lean
+    # (no incremental, no debuginfo, freed disk) so the runner agent survives
+    # the whole suite; the 50-minute timeout guards against runaway tests.
     runs-on: ubuntu-22.04
     timeout-minutes: 120
-    continue-on-error: true
+    continue-on-error: false
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
