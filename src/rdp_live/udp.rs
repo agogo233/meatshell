@@ -102,7 +102,7 @@ impl UdpTunnel {
             }
         }
 
-        let transport = bootstrap.take_transport()?;
+        let mut transport = bootstrap.take_transport()?;
         let sender = transport.sender();
 
         // Two background tasks bridge the async tunnel to this blocking thread:
@@ -114,7 +114,7 @@ impl UdpTunnel {
         // the worker. The push side is a tokio channel: the session thread feeds
         // it with a blocking-safe `try_send`, and the task awaits `recv()`.
         let (recv_tx, recv_rx) = mpsc::channel();
-        let (send_tx, send_rx) = tokio::sync::mpsc::channel(256);
+        let (send_tx, mut send_rx) = tokio::sync::mpsc::channel(256);
         runtime.spawn(async move {
             while let Some(payload) = transport.recv().await {
                 if recv_tx.send(payload).is_err() {
