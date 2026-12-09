@@ -67,6 +67,7 @@ export struct SessionDraft {
     rdp-sound: bool,
     rdp-clipboard: bool,
     rdp-gfx: bool,
+    rdp-avc444: bool,
     rdp-extra-args: string,
     encoding: string,
     // Honor VT100 line drawing (DEC Special Graphics) even in UTF-8 mode (#376),
@@ -765,6 +766,7 @@ export component SessionDialog inherits ModalLayer {
     in-out property <bool> draft-rdp-sound: false;
     in-out property <bool> draft-rdp-clipboard: true;
     in-out property <bool> draft-rdp-gfx: true;
+    in-out property <bool> draft-rdp-avc444: false;
     in-out property <string> draft-rdp-extra-args: "";
     in-out property <bool> show-rdp-advanced: false;
     in-out property <string> rdp-preview: "";
@@ -873,6 +875,7 @@ export component SessionDialog inherits ModalLayer {
             rdp-sound: root.draft-rdp-sound,
             rdp-clipboard: root.draft-rdp-clipboard,
             rdp-gfx: root.draft-rdp-gfx,
+            rdp-avc444: root.draft-rdp-avc444,
             rdp-extra-args: root.draft-rdp-extra-args,
             encoding: root.draft-encoding,
             vt100-drawing: root.draft-vt100-drawing,
@@ -1605,6 +1608,11 @@ export component SessionDialog inherits ModalLayer {
                 CheckBox { text: @tr("Redirect sound"); checked <=> root.draft-rdp-sound; }
                 CheckBox { text: @tr("Clipboard sharing"); checked <=> root.draft-rdp-clipboard; }
                 CheckBox { text: @tr("Graphics acceleration (GFX)"); checked <=> root.draft-rdp-gfx; }
+                CheckBox {
+                    text: @tr("Prefer H.264 AVC444 (built-in desktop, high bandwidth)");
+                    enabled: root.draft-rdp-gfx;
+                    checked <=> root.draft-rdp-avc444;
+                }
                 CheckBox { text: @tr("Advanced FreeRDP arguments"); checked <=> root.show-rdp-advanced; }
                 if root.show-rdp-advanced : VerticalLayout {
                     spacing: 4px;

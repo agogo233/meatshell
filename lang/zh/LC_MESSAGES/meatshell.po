@@ -1062,6 +1062,9 @@ msgstr "共享剪贴板"
 msgid "Graphics acceleration (GFX)"
 msgstr "图形加速（GFX）"
 
+msgid "Prefer H.264 AVC444 (built-in desktop, high bandwidth)"
+msgstr "优先 H.264 AVC444（内置桌面，高带宽）"
+
 msgid "Advanced FreeRDP arguments"
 msgstr "高级 FreeRDP 参数"
 

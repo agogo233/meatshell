@@ -186,6 +186,7 @@ pub(crate) fn wire_session_callbacks(
             w.set_dialog_rdp_sound(false);
             w.set_dialog_rdp_clipboard(true);
             w.set_dialog_rdp_gfx(true);
+            w.set_dialog_rdp_avc444(false);
             w.set_dialog_rdp_extra_args("".into());
             w.set_dialog_rdp_show_advanced(false);
             w.set_dialog_encoding("UTF-8".into());
@@ -696,6 +697,7 @@ pub(crate) fn wire_session_callbacks(
                 w.set_dialog_rdp_sound(session.rdp_sound);
                 w.set_dialog_rdp_clipboard(session.rdp_clipboard);
                 w.set_dialog_rdp_gfx(session.rdp_gfx);
+                w.set_dialog_rdp_avc444(session.rdp_avc444);
                 w.set_dialog_rdp_extra_args(session.rdp_extra_args.clone().into());
                 w.set_dialog_rdp_show_advanced(!session.rdp_extra_args.is_empty());
                 w.set_dialog_encoding(session.encoding.clone().into());

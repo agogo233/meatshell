@@ -1507,6 +1507,7 @@ export component AppWindow inherits Window {
     in-out property <bool> dialog-rdp-sound: false;
     in-out property <bool> dialog-rdp-clipboard: true;
     in-out property <bool> dialog-rdp-gfx: true;
+    in-out property <bool> dialog-rdp-avc444: false;
     in-out property <string> dialog-rdp-extra-args: "";
     in-out property <bool> dialog-rdp-show-advanced: false;
     in-out property <string> dialog-rdp-preview: "";
@@ -5989,6 +5990,7 @@ export component AppWindow inherits Window {
         draft-rdp-sound <=> root.dialog-rdp-sound;
         draft-rdp-clipboard <=> root.dialog-rdp-clipboard;
         draft-rdp-gfx <=> root.dialog-rdp-gfx;
+        draft-rdp-avc444 <=> root.dialog-rdp-avc444;
         draft-rdp-extra-args <=> root.dialog-rdp-extra-args;
         show-rdp-advanced <=> root.dialog-rdp-show-advanced;
         rdp-preview <=> root.dialog-rdp-preview;

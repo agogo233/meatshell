@@ -75,6 +75,10 @@ pub(crate) struct Config {
     /// Whether to negotiate the EGFX dynamic channel for GFX codecs (RFX,
     /// ClearCodec, …) instead of legacy bitmap updates.
     pub(crate) gfx: bool,
+    /// Advertise the version 10 capability sets so the server can send H.264
+    /// AVC444. Off means AVC420 only (the set mstsc negotiates); see
+    /// [`GfxHandler::capabilities`] for why 444 must be asked for explicitly.
+    pub(crate) avc444: bool,
 }
 
 /// The decoded desktop, shared between the worker (writing) and the UI (reading
@@ -814,17 +818,142 @@ fn blit(image: &DecodedImage, rect: &InclusiveRectangle, out: &mut [u8]) {
 }
 
 /// Passive EGFX handler: `ActiveStage` composites decoded frames into the
-/// session image itself, so the only thing needed here is the capability sets
-/// the client advertises during negotiation, plus a log of the set the
-/// server actually confirmed (it decides whether the session runs on H.264
-/// or on the legacy codecs).
-struct GfxHandler;
+/// session image itself, so this only chooses the capability sets the client
+/// advertises, logs the set the server confirms, and keeps a per-codec frame
+/// count for diagnosing a session that stays slow.
+struct GfxHandler {
+    avc444: bool,
+    counts: CodecCounts,
+    last_counts_log: std::time::Instant,
+}
+
+#[derive(Default)]
+struct CodecCounts {
+    frames: u64,
+    avc420: u64,
+    avc444: u64,
+    rfx: u64,
+    clear: u64,
+    planar: u64,
+    raw: u64,
+    alpha: u64,
+}
+
+impl GfxHandler {
+    fn new(avc444: bool) -> Self {
+        Self {
+            avc444,
+            counts: CodecCounts::default(),
+            last_counts_log: std::time::Instant::now(),
+        }
+    }
+
+    fn log_counts_if_due(&mut self) {
+        const EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+        if self.last_counts_log.elapsed() < EVERY {
+            return;
+        }
+        self.last_counts_log = std::time::Instant::now();
+        let c = &self.counts;
+        tracing::debug!(
+            frames = c.frames,
+            avc420 = c.avc420,
+            avc444 = c.avc444,
+            rfx = c.rfx,
+            clear = c.clear,
+            planar = c.planar,
+            raw = c.raw,
+            alpha = c.alpha,
+            // Cumulative: bitmap updates, not frames — one frame may arrive as
+            // many tiles (progressive) and `frames` counts the completions.
+            "rdp: gfx counters"
+        );
+    }
+}
+
 impl ironrdp_egfx::client::GraphicsPipelineHandler for GfxHandler {
+    /// Which EGFX capability sets to advertise.
+    ///
+    /// The server picks the strongest advertised set. The version 10 sets
+    /// (`V10` … `V10_7`) imply AVC444; with the AVC444 policy left disabled a
+    /// Windows server does not downgrade to AVC420 — it just never sends H.264
+    /// at all and stays on RFX (single-digit frame rates on a public link).
+    /// mstsc avoids that by advertising AVC420 through `V8_1` only, so that is
+    /// the default here; the version 10 sets are opt-in per session.
+    fn capabilities(&self) -> Vec<ironrdp_egfx::pdu::CapabilitySet> {
+        use ironrdp_egfx::pdu::{
+            CapabilitiesV10Flags, CapabilitiesV103Flags, CapabilitiesV104Flags,
+            CapabilitiesV107Flags, CapabilitiesV81Flags, CapabilitiesV8Flags, CapabilitySet,
+        };
+        if !self.avc444 {
+            return vec![
+                CapabilitySet::V8_1 {
+                    flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
+                },
+                CapabilitySet::V8 {
+                    flags: CapabilitiesV8Flags::SMALL_CACHE,
+                },
+            ];
+        }
+        // Mirror of the ironrdp-egfx default (keep in sync with the pinned
+        // 0.5 series): leads with AVC444 and keeps AVC420/V8 as fallbacks.
+        vec![
+            CapabilitySet::V10_7 {
+                flags: CapabilitiesV107Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V10_6 {
+                flags: CapabilitiesV104Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V10_5 {
+                flags: CapabilitiesV104Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V10_4 {
+                flags: CapabilitiesV104Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V10_3 {
+                flags: CapabilitiesV103Flags::empty(),
+            },
+            CapabilitySet::V10_2 {
+                flags: CapabilitiesV10Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V10_1,
+            CapabilitySet::V10 {
+                flags: CapabilitiesV10Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V8_1 {
+                flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V8 {
+                flags: CapabilitiesV8Flags::SMALL_CACHE,
+            },
+        ]
+    }
+
     fn on_capabilities_confirmed(&mut self, caps: &ironrdp_egfx::pdu::CapabilitySet) {
         // The set the server picked decides everything after this point: AVC
         // means H.264 frames, V8 means RFX. A public-internet session that ends
         // up on V8 is the one that crawls, so this is the line to watch.
         tracing::info!("rdp: graphics capability set confirmed: {caps:?}");
+    }
+
+    fn on_bitmap_updated(&mut self, update: &ironrdp_egfx::client::BitmapUpdate) {
+        use ironrdp_egfx::pdu::Codec1Type;
+        match update.codec_id {
+            Codec1Type::Avc420 => self.counts.avc420 += 1,
+            Codec1Type::Avc444 | Codec1Type::Avc444v2 => self.counts.avc444 += 1,
+            Codec1Type::RemoteFx => self.counts.rfx += 1,
+            Codec1Type::ClearCodec => self.counts.clear += 1,
+            Codec1Type::Planar => self.counts.planar += 1,
+            Codec1Type::Alpha => self.counts.alpha += 1,
+            // Progressive tiles are delivered as uncompressed after decoding.
+            Codec1Type::Uncompressed => self.counts.raw += 1,
+        }
+        self.log_counts_if_due();
+    }
+
+    fn on_frame_complete(&mut self, _frame_id: u32) {
+        self.counts.frames += 1;
+        self.log_counts_if_due();
     }
 }
 
@@ -958,14 +1087,16 @@ fn handshake(config: &Config) -> Result<(ConnectionResult, Upgraded), String> {
     // `ActiveStage` decode and composite them into the same image; without it
     // the server would have no player to negotiate EGFX with.
     let dynamic = if config.gfx {
-        // The decoder is what lets us advertise AVC444: without it every
-        // capability set that implies H.264 is filtered out of the
-        // advertisement and the server falls back to V8 (RFX/ClearCodec),
-        // which on a public network crawls at single-digit frame rates.
-        // A decoder that fails to start still leaves us on V8, so the
-        // connection itself never depends on it.
+        // The decoder is what lets us advertise H.264 at all: without it every
+        // capability set that implies it is filtered out of the advertisement
+        // and the server falls back to V8 (RFX/ClearCodec), which on a public
+        // network crawls at single-digit frame rates. A decoder that fails to
+        // start still leaves us on V8, so the connection never depends on it.
+        // AVC444 is opt-in: advertising only the version 10 sets (the old
+        // behaviour) makes a server whose AVC444 policy is disabled stop at
+        // RFX instead of using AVC420, so the default offers V8_1 alone.
         dynamic.with_dynamic_channel(ironrdp_egfx::client::GraphicsPipelineClient::new(
-            Box::new(GfxHandler),
+            Box::new(GfxHandler::new(config.avc444)),
             load_h264_decoder(),
         ))
     } else {
@@ -1207,11 +1338,69 @@ mod tests {
             width: 800,
             height: 600,
             gfx: false,
+            avc444: false,
         };
         assert!(!connector_config(&base).support_dyn_vc_gfx_protocol);
         assert!(
             connector_config(&Config { gfx: true, ..base }).support_dyn_vc_gfx_protocol
         );
+    }
+
+    /// The default H.264 advertisement must match mstsc: AVC420 through `V8_1`
+    /// only. A Windows server whose AVC444 policy is disabled ignores the
+    /// version 10 sets rather than downgrading to 420, so advertising them by
+    /// default is what leaves a session on RFX.
+    #[test]
+    fn default_capabilities_advertise_avc420_only() {
+        use ironrdp_egfx::client::GraphicsPipelineHandler as _;
+        use ironrdp_egfx::pdu::CapabilitySet;
+
+        let caps = GfxHandler::new(false).capabilities();
+        assert!(
+            matches!(caps.first(), Some(CapabilitySet::V8_1 { .. })),
+            "AVC420 must lead the advertisement"
+        );
+        let is_v10 = |cap: &CapabilitySet| {
+            matches!(
+                cap,
+                CapabilitySet::V10 { .. }
+                    | CapabilitySet::V10_1
+                    | CapabilitySet::V10_2 { .. }
+                    | CapabilitySet::V10_3 { .. }
+                    | CapabilitySet::V10_4 { .. }
+                    | CapabilitySet::V10_5 { .. }
+                    | CapabilitySet::V10_6 { .. }
+                    | CapabilitySet::V10_7 { .. }
+                    | CapabilitySet::V10_6Err { .. }
+            )
+        };
+        assert!(
+            !caps.iter().any(is_v10),
+            "no AVC444 set may be advertised by default"
+        );
+        assert!(
+            caps.iter().any(|cap| matches!(cap, CapabilitySet::V8 { .. })),
+            "a server without GFX codecs still needs the V8 fallback"
+        );
+    }
+
+    /// Opting in must bring back the version 10 sets (AVC444) while keeping
+    /// AVC420 and V8 reachable for servers that only do the older codecs.
+    #[test]
+    fn avc444_capabilities_lead_with_v10_and_keep_fallbacks() {
+        use ironrdp_egfx::client::GraphicsPipelineHandler as _;
+        use ironrdp_egfx::pdu::{CapabilitiesV81Flags, CapabilitySet};
+
+        let caps = GfxHandler::new(true).capabilities();
+        assert!(matches!(caps.first(), Some(CapabilitySet::V10_7 { .. })));
+        assert!(
+            caps.iter().any(|cap| matches!(
+                cap,
+                CapabilitySet::V8_1 { flags } if flags.contains(CapabilitiesV81Flags::AVC420_ENABLED)
+            )),
+            "AVC420 stays advertised as a fallback"
+        );
+        assert!(caps.iter().any(|cap| matches!(cap, CapabilitySet::V8 { .. })));
     }
 
     /// A GFX ResetGraphics resizes the image without a connection sequence.

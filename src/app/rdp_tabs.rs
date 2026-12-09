@@ -1072,6 +1072,7 @@ pub(super) fn live_config(
             .map_or(session.rdp_height, |(_, height)| height)
             .max(crate::rdp::MIN_DESKTOP_SIDE),
         gfx: session.rdp_gfx,
+        avc444: session.rdp_avc444,
     })
 }
 

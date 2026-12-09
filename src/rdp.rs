@@ -1201,6 +1201,7 @@ mod tests {
             "rdp_sound",
             "rdp_clipboard",
             "rdp_gfx",
+            "rdp_avc444",
             "rdp_extra_args",
         ] {
             old.as_object_mut().unwrap().remove(key);
@@ -1212,6 +1213,7 @@ mod tests {
         assert_eq!(session.rdp_cert_policy, "ignore");
         assert_eq!(session.rdp_network, "auto");
         assert!(!session.rdp_sound && session.rdp_clipboard && session.rdp_gfx);
+        assert!(!session.rdp_avc444, "AVC444 is opt-in");
         assert!(session.rdp_extra_args.is_empty());
 
         let mut selected = session;
@@ -1224,6 +1226,7 @@ mod tests {
         selected.rdp_sound = true;
         selected.rdp_clipboard = false;
         selected.rdp_gfx = false;
+        selected.rdp_avc444 = true;
         let saved: Session =
             serde_json::from_value(serde_json::to_value(selected).unwrap()).unwrap();
         assert!(saved.rdp_legacy_tls && saved.rdp_admin && saved.rdp_smart_sizing);
@@ -1231,6 +1234,7 @@ mod tests {
         assert_eq!(saved.rdp_network, "wan");
         assert_eq!(saved.rdp_extra_args, "网络=局域网");
         assert!(saved.rdp_sound && !saved.rdp_clipboard && !saved.rdp_gfx);
+        assert!(saved.rdp_avc444);
     }
 
     // FreeRDP-only: `preview_args` deliberately refuses on Windows (mstsc).

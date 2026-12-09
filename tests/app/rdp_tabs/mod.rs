@@ -87,9 +87,15 @@ fn session(host: &str) -> Session {
 fn live_config_carries_the_gfx_choice() {
     let mut target = session("10.0.0.5");
     target.rdp_gfx = true;
-    assert!(rdp_tabs::live_config(&target, None).unwrap().gfx);
+    target.rdp_avc444 = true;
+    let live = rdp_tabs::live_config(&target, None).unwrap();
+    assert!(live.gfx);
+    assert!(live.avc444);
     target.rdp_gfx = false;
-    assert!(!rdp_tabs::live_config(&target, None).unwrap().gfx);
+    target.rdp_avc444 = false;
+    let live = rdp_tabs::live_config(&target, None).unwrap();
+    assert!(!live.gfx);
+    assert!(!live.avc444);
 }
 
 /// No client could be started: the card says so, the strip dot goes amber, and

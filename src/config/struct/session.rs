@@ -105,6 +105,7 @@ fn default_rdp_cert_policy() -> String { "ignore".into() }
 fn default_rdp_network() -> String { "auto".into() }
 fn default_rdp_clipboard() -> bool { true }
 fn default_rdp_gfx() -> bool { true }
+fn default_rdp_avc444() -> bool { false }
 
 /// Per-session override of the global session-log setting (#265).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -326,6 +327,13 @@ pub struct Session {
     pub rdp_clipboard: bool,
     #[serde(default = "default_rdp_gfx")]
     pub rdp_gfx: bool,
+    /// Prefer H.264 AVC444 for the built-in desktop: sharper chroma, higher
+    /// bandwidth. Off by default — AVC420 is what mstsc negotiates, and servers
+    /// that leave the AVC444 policy disabled fall back to RFX (single-digit
+    /// frame rates) instead of using 420 when only the version 10 sets are
+    /// advertised.
+    #[serde(default = "default_rdp_avc444")]
+    pub rdp_avc444: bool,
     /// One FreeRDP argument or supported bilingual alias per line.
     #[serde(default)]
     pub rdp_extra_args: String,
@@ -612,6 +620,7 @@ impl Session {
             rdp_sound: false,
             rdp_clipboard: true,
             rdp_gfx: default_rdp_gfx(),
+            rdp_avc444: default_rdp_avc444(),
             rdp_extra_args: String::new(),
             encoding: default_encoding(),
             vt100_drawing: default_vt100_drawing(),

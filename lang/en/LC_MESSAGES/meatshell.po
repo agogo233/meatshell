@@ -1071,6 +1071,9 @@ msgstr "Clipboard sharing"
 msgid "Graphics acceleration (GFX)"
 msgstr "Graphics acceleration (GFX)"
 
+msgid "Prefer H.264 AVC444 (built-in desktop, high bandwidth)"
+msgstr "Prefer H.264 AVC444 (built-in desktop, high bandwidth)"
+
 msgid "Advanced FreeRDP arguments"
 msgstr "Advanced FreeRDP arguments"
 
