@@ -5,6 +5,21 @@ All notable changes are documented here. 本文件记录所有重要变更。
 
 ## [Unreleased]
 
+- **SFTP 本地收藏与最近目录现在能跨重启保留。** 此前本分支在上游重构合并时漏掉了这条链路：本地窗格里加的书签和最近打开的目录只活在当前进程内，重启即丢，旧配置里已有的收藏也不会显示。现在启动时读回、退出时保存，与上游一致。
+- **Local SFTP bookmarks and recent folders now survive a restart.** This fork lost that chain during the upstream refactor merge: the bookmarks and recently opened folders of the local pane lived only in the running process, so they vanished on restart and collections stored by older configs never showed up. They are now restored on startup and saved on exit, matching upstream.
+
+- **恢复把远程文件拖出到系统文件管理器（#504）。** 此前本分支有意未接线的拖出功能现已整套接回：Windows 上可直接把远程文件拖进资源管理器（虚拟文件，边下边用，不落临时目录），macOS 上拖进访达（文件承诺，访达自选存放位置）。传输侧与上游一致，无需额外配置；Linux 与上游一致，暂不支持。
+- **Dragging remote files out to the OS file manager is back (#504).** The drag-out feature this fork had deliberately left unwired is now wired end to end: on Windows a remote file can be dragged straight into Explorer (virtual files, streamed on demand, nothing staged on disk), on macOS into Finder (file promises, Finder picks the destination). The transfer side matches upstream and needs no extra setup; Linux stays unsupported, as upstream.
+
+- **终端里的鼠标拖拽重新按上游方式上报。** 此前本分支把鼠标按下延迟到抬起才转发，导致 btop / htop / micro 这类开启鼠标上报的远程程序收不到拖拽事件（拖动被当成本地选区，远端无法拖选文字）。现在按下立即转发、拖拽按 32 上报、抬起配对发送，与上游一致；按住 Shift 仍在本地选字。
+- **Mouse drags in the terminal are reported upstream-style again.** This fork delayed the mouse press until the release, so remote programs with mouse reporting (btop / htop / micro) never saw drag events — a drag became a local selection and the remote side could not drag-select text. The press is now forwarded immediately, drags are reported as 32 and the release is paired with it, matching upstream; Shift still selects locally.
+
+- **新会话默认允许 MCP 访问（与上游一致）。** 此前本分支默认不勾选「允许 MCP 访问此会话」，与上游相反：老配置里没有该字段的会话同样被视为不可见，老脚本或 AI 客户端升级后可能突然找不到会话。现在新会话默认勾选、老配置按可见处理；只想手动使用的服务器，在会话编辑窗口取消勾选即可。
+- **New sessions are exposed to MCP by default again (matching upstream).** This fork started new sessions with "allow MCP access to this session" unchecked, the opposite of upstream, and treated legacy configs without the field as hidden as well — so existing scripts or AI clients could suddenly stop finding a session after upgrading. New sessions now start ticked and legacy configs count as visible; untick the box in the session editor to keep a server manual-only.
+
+- **命令行 / AI 助手的文件传输冲突处理回到上游行为。** 上传遇到远端同名文件时直接覆盖（此前套用会话的重名策略，在「询问」策略下无人应答时会被跳过或保留两份）；下载在本地已有同名文件时仍然报错不再写，只在「检查通过到真正写入」这一瞬间新出现同名文件时按上游方式覆盖。
+- **File transfers over the CLI / AI assistant follow the upstream conflict handling again.** An upload overwrites an existing remote file (it used to apply the session's duplicate policy, which under the "ask" policy could skip or keep both copies when nobody could answer); a download still refuses to write when a local file of the same name already exists, and only overwrites when the name appears in the short window between that check and the write, as upstream does.
+
 - **内置远程桌面默认按 H.264 AVC420 协商，AVC444 改为可选，修复公网下画面只有个位数帧率的问题。** 客户端已内置 OpenH264 解码器，但此前默认广告的是 AVC444 能力集：不少 Windows 服务器没有开启 AVC444 策略，确认能力集后并不会降级用 AVC420，而是直接退回 RFX / Progressive，画面依旧只有个位数帧率。现在默认只广告 AVC420（与系统自带远程桌面客户端一致），服务器会改用 H.264 视频编码；需要更锐利的色度时，可在会话设置的「图形加速」下勾选「优先 H.264 AVC444」（适合内网 / 高带宽）。解码器初始化失败时自动回退老格式，连接本身不受影响。
 - **The built-in remote desktop now negotiates H.264 AVC420 by default, with AVC444 as an opt-in, fixing single-digit frame rates over public networks.** The client already bundled an OpenH264 decoder, but it used to advertise the AVC444 capability sets by default: many Windows servers leave the AVC444 policy disabled, and after confirming those sets they do not fall back to AVC420 — they stay on RFX / Progressive and remain at single-digit frame rates. It now advertises AVC420 only (matching the system remote desktop client), so the server switches to H.264. For sharper chroma, "Prefer H.264 AVC444" can be enabled under "Graphics acceleration" (best on LAN / high-bandwidth links). If the decoder cannot start, it falls back to the legacy codecs automatically and the connection itself is unaffected.
 
