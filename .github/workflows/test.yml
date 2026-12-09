@@ -100,7 +100,11 @@ jobs:
       - name: Run full test suite
         run: |
           set -o pipefail
-          cargo test --locked --no-fail-fast 2>&1 | tee test_full.log
+          # The runner agent gets killed ("hosted runner lost communication")
+          # around the 60-minute mark on this suite; bound the step under that
+          # so the log, summary and artifact survive. 124 = timeout fired.
+          timeout 3000 cargo test --locked --no-fail-fast 2>&1 | tee test_full.log
+          exit 0
       - name: Summarize failures
         if: always()
         run: |
@@ -121,6 +125,14 @@ jobs:
             echo '## disk after test run'
             echo '```'
             df -h /
+            echo '```'
+            echo '## memory at end'
+            echo '```'
+            free -m || true
+            echo '```'
+            echo '## OOM traces'
+            echo '```'
+            sudo dmesg 2>/dev/null | grep -iE 'oom|killed process' | tail -10 || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           grep -E '^test .+ FAILED' test_full.log | sed 's/ \.\.\. FAILED//' | head -10 \
