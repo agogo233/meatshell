@@ -204,10 +204,8 @@ jemallocator = "0.5"
 # import library at link time when using the MSVC toolchain (#224).
 [target.'cfg(target_os = "macos")'.dependencies]
 slint = { version = "=1.18.1", default-features = false, features = ["renderer-skia"] }
-# SFTP drag-out to Finder with file promises (#504, src/attic/drag_out_mac.rs).
-# The module is archived and not compiled (see src/attic/README.md); the deps
-# are kept so unwiring needs no Cargo.lock change. Same versions already in
-# Cargo.lock; only the features used are enabled.
+# SFTP drag-out to Finder with file promises (#504, src/app/drag_out_mac.rs).
+# Same versions already in Cargo.lock; only the features used are enabled.
 objc2 = "0.6.4"
 block2 = "0.6.2"
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
@@ -288,8 +286,8 @@ strip = "symbols"
 panic = "abort"
 
 # Size-optimised CI variant: job `windows-x86_64-size` in
-# .github/workflows/release.yml builds with `--profile release-size` to produce
-# a smaller Windows artifact. Inherits the release settings above
+# .github/workflows/windows-size.yml builds with `--profile release-size` to
+# produce a smaller Windows artifact. Inherits the release settings above
 # (codegen-units=1, strip, panic=abort); `s` trades a little speed for size and
 # fat LTO removes cross-crate dead code that thin LTO misses.
 [profile.release-size]

@@ -215,6 +215,51 @@ pub(super) fn collect_sftp_selected(
     paths
 }
 
+/// What a drag starting on `row` carries (#504): every checked entry when the
+/// row is one of several checked ones, otherwise just that row.
+pub(super) fn drag_out_items(
+    w: &AppWindow,
+    tab_id: &str,
+    row: i32,
+) -> Vec<super::drag_out::DragItem> {
+    let terminals = w.get_terminals();
+    let Some(tm) = terminals.as_any().downcast_ref::<VecModel<TerminalState>>() else {
+        return Vec::new();
+    };
+    let Some(term) = (0..tm.row_count())
+        .filter_map(|i| tm.row_data(i))
+        .find(|t| t.id.as_str() == tab_id)
+    else {
+        return Vec::new();
+    };
+    let Some(entry) = usize::try_from(row)
+        .ok()
+        .and_then(|i| term.sftp_entries.row_data(i))
+    else {
+        return Vec::new();
+    };
+    if entry.selected && term.sftp_selected_count > 1 {
+        // macOS needs to know folders up front (the drag's file types).
+        let dirs: std::collections::HashSet<String> = (0..term.sftp_entries.row_count())
+            .filter_map(|i| term.sftp_entries.row_data(i))
+            .filter(|e| e.is_dir)
+            .map(|e| e.full_path.to_string())
+            .collect();
+        collect_sftp_selected(tm, tab_id)
+            .into_iter()
+            .map(|remote| super::drag_out::DragItem {
+                is_dir: dirs.contains(&remote),
+                remote,
+            })
+            .collect()
+    } else {
+        vec![super::drag_out::DragItem {
+            remote: entry.full_path.to_string(),
+            is_dir: entry.is_dir,
+        }]
+    }
+}
+
 /// Shift+click range selection: make the checked set exactly the rows between
 /// `from` and `to` inclusive (either order, clamped to the list). Only rows
 /// whose state changes are written back, so large listings don't re-render

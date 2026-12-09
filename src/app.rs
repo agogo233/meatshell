@@ -16,6 +16,7 @@ mod color_theme;
 mod completion;
 mod credentials;
 mod terminal_scheme;
+mod drag_out;
 pub(crate) mod core;
 mod editor_host;
 mod editor_tabs;
@@ -83,7 +84,8 @@ mod window;
 // 层（rustc 对未引用模块零告警）；settings_callbacks/misc_callbacks 已由
 // 8e3bb74 删除、helpers/session_callbacks 已被自拆新版替代并删除，
 // session_test 已迁回 app/（5b68df5 启用上游 EditorTest 票据）、
-// drag_out 暂缓、editor/tests 仍待显式决策取用。
+// drag_out 已接回 app/（#504 拖出到系统文件管理器）、
+// editor/tests 仍待显式决策取用。
 
 use self::ai::*;
 use self::ai_audit::*;

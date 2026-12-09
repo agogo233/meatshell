@@ -3343,10 +3343,7 @@ export component SftpPanel inherits Rectangle {
                                                     self.absolute-position.x + self.mouse-x,
                                                     self.absolute-position.y + self.mouse-y);
                                             } else {
-                                                // #504: dragging rows out to the OS file
-                                                // manager is intentionally not implemented
-                                                // in this fork — the gesture is a no-op.
-                                                root.drag-out-started = false;
+                                                root.drag-out(i);
                                             }
                                         } else if (root.drag-out-started && root.drag-active) {
                                             let ax = self.absolute-position.x + self.mouse-x;
