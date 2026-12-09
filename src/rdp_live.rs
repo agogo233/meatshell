@@ -11,17 +11,22 @@
 //! slow server cannot stall the window.
 
 use std::io::Write as _;
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 
 use ironrdp_blocking::Framed;
+use ironrdp_connector::credssp::{CredsspProcessGenerator, CredsspSequence, KerberosConfig};
 use ironrdp_connector::connection_activation::{ConnectionActivationFactory, ConnectionActivationState};
-use ironrdp_connector::{ClientConnector, ConnectionResult, Credentials, Sequence as _, State as _, Written};
+use ironrdp_connector::{
+    ClientConnector, ClientConnectorState, ConnectionOutcome, ConnectionResult, Credentials,
+    MultitransportResult, Sequence as _, ServerName, State as _, Written,
+};
 use ironrdp_pdu::WriteBuf;
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_displaycontrol::pdu::MonitorLayoutEntry;
+use ironrdp_dvc::pdu::SoftSyncTunnelType;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_pdu::geometry::{InclusiveRectangle, Rectangle as _};
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType, MultiTransportFlags};
@@ -32,8 +37,13 @@ use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
 use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
+use sspi::credssp::ClientState;
+use sspi::generator::GeneratorState;
 
 use crate::i18n::t;
+
+mod udp;
+use self::udp::UdpTunnel;
 
 /// How long a socket read may block before the worker looks for input again.
 /// A keystroke waits at most this long, and the server's own frames arrive well
@@ -217,7 +227,7 @@ fn run(
     on_event: &dyn Fn(Event),
     meter: &Meter,
 ) {
-    let (result, framed) = match handshake(&config) {
+    let (result, framed, udp) = match handshake(&config) {
         Ok(opened) => opened,
         Err(message) => {
             tracing::warn!("rdp: {} — {message}", config.host);
@@ -252,7 +262,7 @@ fn run(
         result.user_channel_id,
     );
     report_end(
-        session_loop(frame, on_event, result, framed, image, requests, activation, meter),
+        session_loop(frame, on_event, result, framed, image, requests, activation, meter, udp),
         &config.host,
         on_event,
     );
@@ -298,6 +308,7 @@ fn session_loop(
     requests: Receiver<Input>,
     activation: ConnectionActivationFactory,
     meter: &Meter,
+    udp: Option<UdpTunnel>,
 ) -> Result<End, String> {
     let mut stage = ActiveStageBuilder {
         static_channels: result.static_channels,
@@ -310,6 +321,15 @@ fn session_loop(
         pointer_software_rendering: result.pointer_software_rendering,
     }
     .build();
+
+    // Offer the reliable-UDP tunnel to the DRDYNVC Soft-Sync exchange. It must
+    // be armed before the server's SoftSyncRequest can arrive, otherwise the
+    // server never moves the graphics channel onto it.
+    if udp.is_some() {
+        if let Err(error) = stage.enable_reliable_udp_dvc_tunnel() {
+            tracing::warn!("rdp: RDP-UDP tunnel could not be armed for Soft-Sync: {error}");
+        }
+    }
 
     let mut last_push = std::time::Instant::now() - FRAME_MIN_GAP;
     // When the oldest unpainted change arrived, if there is one.
@@ -388,6 +408,34 @@ fn session_loop(
         // here would be the mid-repaint one. Only a frame that has waited past
         // `FRAME_MAX_HOLD` goes out from this point.
         publish_if_due(on_event, &mut pending, &mut last_push, meter, false);
+
+        // RDP-UDP sideband: once Soft-Sync has moved the graphics channel onto
+        // the tunnel, the desktop's pixels arrive here instead of over TCP.
+        // Drain whatever is waiting and composite it, before the TCP read.
+        //
+        // Only drain after the Soft-Sync request has been processed: the server
+        // starts sending on the tunnel the moment it sends that request (which
+        // rides TCP), so payloads can land before the switch completes. They
+        // then wait in the channel and are drained on the iteration where the
+        // switch has been observed.
+        if let Some(udp) = &udp {
+            if stage.reliable_udp_dvc_tunnel_in_use() {
+                let (terminated, processed) = process_udp_payloads(udp, &mut stage, &mut image, meter)?;
+                if processed {
+                    let (painted, resized) = copy_damage(&mut stage, &mut image, frame);
+                    if let Some((width, height)) = resized {
+                        on_event(Event::Resized { width, height });
+                    }
+                    if painted && pending.is_none() {
+                        pending = Some(std::time::Instant::now());
+                    }
+                }
+                if terminated {
+                    publish_if_due(on_event, &mut pending, &mut last_push, meter, true);
+                    return Ok(End::ServerClosed);
+                }
+            }
+        }
 
         let (action, payload) = match framed.read_pdu() {
             Ok(frame) => frame,
@@ -762,6 +810,46 @@ fn write_error(error: std::io::Error) -> String {
     format!("{}: {error}", t("无法写入远程连接", "cannot write to the connection"))
 }
 
+/// Pull every DVC payload already waiting on the RDP-UDP tunnel, composite it
+/// into the session image, and push the pipeline's replies back through the
+/// tunnel instead of the main connection.
+///
+/// Returns `(terminated, processed)`: `terminated` when the server ended the
+/// session, `processed` when any payload was actually handled (the caller
+/// republishes the picture only then).
+fn process_udp_payloads(
+    udp: &UdpTunnel,
+    stage: &mut ActiveStage,
+    image: &mut DecodedImage,
+    meter: &Meter,
+) -> Result<(bool, bool), String> {
+    let mut terminated = false;
+    let mut processed = false;
+    while let Some(payload) = udp.try_recv() {
+        processed = true;
+        meter.took(payload.len());
+        let (batch, outputs) = stage
+            .process_dvc_tunnel(image, SoftSyncTunnelType::RELIABLE_UDP, &payload)
+            .map_err(|error| format!("{}: {error}", t("无法解析远程画面", "cannot decode the remote screen")))?;
+        // Replies stay unframed on the tunnel: encode each and hand it to the
+        // sideband rather than the main connection.
+        for message in batch.messages() {
+            let bytes = message
+                .encode_unframed_pdu()
+                .map_err(|error| format!("{}: {error}", t("无法发送输入", "cannot send input")))?;
+            let len = bytes.len();
+            udp.send(bytes);
+            meter.sent(len);
+        }
+        for output in &outputs {
+            if matches!(output, ActiveStageOutput::Terminate(_)) {
+                terminated = true;
+            }
+        }
+    }
+    Ok((terminated, processed))
+}
+
 /// Refresh the shared buffer for whatever the last call changed. Returns
 /// `(painted, resized)`: the latter is set when the image size changed underneath
 /// us, which the tab has to hear about so it scales the new frame correctly.
@@ -1062,7 +1150,7 @@ fn platform() -> MajorPlatformType {
 
 type Upgraded = Framed<tokio_rustls::rustls::StreamOwned<tokio_rustls::rustls::ClientConnection, TcpStream>>;
 
-fn handshake(config: &Config) -> Result<(ConnectionResult, Upgraded), String> {
+fn handshake(config: &Config) -> Result<(ConnectionResult, Upgraded, Option<UdpTunnel>), String> {
     use std::net::ToSocketAddrs as _;
 
     let address = (config.host.as_str(), config.port)
@@ -1119,27 +1207,216 @@ fn handshake(config: &Config) -> Result<(ConnectionResult, Upgraded), String> {
 
     let stream = framed.into_inner_no_leftover();
     let (stream, server_public_key) = upgrade_tls(stream, &config.host)?;
-    let upgraded = ironrdp_blocking::mark_as_upgraded(should_upgrade, &mut connector);
+    let _ = ironrdp_blocking::mark_as_upgraded(should_upgrade, &mut connector);
     let mut framed = Framed::new(stream);
 
     let mut network_client = HttpNetworkClient;
-    let result = ironrdp_blocking::connect_finalize(
-        upgraded,
+    // Drive the sequence to the end ourselves instead of the blocking crate's
+    // `connect_finalize`, which auto-declines the server's multitransport
+    // request. This is the only way to take up the reliable-UDP sideband: the
+    // server surfaces the request, we open the tunnel, and report the outcome.
+    let (outcome, udp) = connect_finalize(
         connector,
         &mut framed,
         &mut network_client,
         config.host.clone().into(),
         server_public_key,
         None,
+        address,
+        rdp_udp_enabled(),
     )
-    .map_err(|error| format!("{}: {error}", t("登录远程桌面失败", "logging on to the remote desktop failed")))?
-    .into_connected()
-    .map_err(|error| format!("{}: {error}", t("服务器要求重定向", "the server asked for a redirection")))?;
+    .map_err(|error| format!("{}: {error}", t("登录远程桌面失败", "logging on to the remote desktop failed")))?;
+    let result = outcome
+        .into_connected()
+        .map_err(|error| format!("{}: {error}", t("服务器要求重定向", "the server asked for a redirection")))?;
 
     // From here on the worker polls: short reads, then look for input.
     let _ = ctl.set_read_timeout(Some(READ_TIMEOUT));
 
-    Ok((result, framed))
+    Ok((result, framed, udp))
+}
+
+/// Whether to take up the RDP-UDP sideband when a server offers it.
+///
+/// `MEATSHELL_RDP_UDP=0` switches it off again without a rebuild — the fallback
+/// is the TCP-only path the session always ran before the sideband existed.
+fn rdp_udp_enabled() -> bool {
+    std::env::var_os("MEATSHELL_RDP_UDP").is_none_or(|value| value != "0")
+}
+
+/// Drive the rest of the connection sequence, answering the server's
+/// Initiate Multitransport Request instead of auto-declining it.
+///
+/// Mirrors `ironrdp_blocking::connect_finalize`, whose CredSSP step and
+/// auto-decline of multitransport are private; the only change is that the
+/// multitransport branch below opens the reliable-UDP sideband when it is
+/// offered, and hands it back to the caller.
+fn connect_finalize(
+    mut connector: ClientConnector,
+    framed: &mut Upgraded,
+    network_client: &mut HttpNetworkClient,
+    server_name: ServerName,
+    server_public_key: Vec<u8>,
+    kerberos_config: Option<KerberosConfig>,
+    server_addr: SocketAddr,
+    udp_enabled: bool,
+) -> Result<(ConnectionOutcome, Option<UdpTunnel>), ironrdp_connector::ConnectorError> {
+    let mut buf = WriteBuf::new();
+    let mut udp: Option<UdpTunnel> = None;
+
+    if connector.should_perform_credssp() {
+        perform_credssp_step(
+            &mut connector,
+            framed,
+            network_client,
+            &mut buf,
+            &server_name,
+            server_public_key,
+            kerberos_config,
+        )?;
+    }
+
+    let outcome = loop {
+        if connector.should_perform_multitransport() {
+            let request = connector.multitransport_request().expect("pending request");
+            let written = if udp.is_none() {
+                match UdpTunnel::try_bootstrap(request, server_addr, server_name.as_str(), udp_enabled) {
+                    Some(tunnel) => {
+                        udp = Some(tunnel);
+                        connector.complete_multitransport(MultitransportResult::Success, &mut buf)?
+                    }
+                    None => connector.skip_multitransport(&mut buf)?,
+                }
+            } else {
+                // The reliable sideband is already up; a second request (the
+                // lossy variant, when the server offers both) is declined.
+                connector.skip_multitransport(&mut buf)?
+            };
+            if written.size().is_some() {
+                framed
+                    .write_all(buf.filled())
+                    .map_err(|error| ironrdp_connector::custom_err!("write all", error))?;
+            }
+            continue;
+        }
+
+        ironrdp_blocking::single_sequence_step(framed, &mut connector, &mut buf)?;
+
+        if let Some(outcome) = connector.state.take_outcome() {
+            break outcome;
+        }
+    };
+
+    match &outcome {
+        ConnectionOutcome::Connected(_) => tracing::info!("Connected with success"),
+        ConnectionOutcome::Redirected(redirection) => {
+            tracing::info!(session_id = redirection.session_id, "Server redirected the connection")
+        }
+    }
+
+    Ok((outcome, udp))
+}
+
+/// The CredSSP (NLA) step of the connection sequence.
+///
+/// Copied from `ironrdp-blocking` 0.12, where it is private to
+/// `connect_finalize`; only the following multitransport step differs here.
+fn perform_credssp_step(
+    connector: &mut ClientConnector,
+    framed: &mut Upgraded,
+    network_client: &mut HttpNetworkClient,
+    buf: &mut WriteBuf,
+    server_name: &ServerName,
+    server_public_key: Vec<u8>,
+    kerberos_config: Option<KerberosConfig>,
+) -> Result<(), ironrdp_connector::ConnectorError> {
+    debug_assert!(connector.should_perform_credssp());
+
+    let selected_protocol = match connector.state {
+        ClientConnectorState::Credssp { selected_protocol, .. } => selected_protocol,
+        _ => return Err(ironrdp_connector::general_err!("invalid connector state for the CredSSP sequence")),
+    };
+
+    let (mut sequence, mut ts_request) = CredsspSequence::init(
+        connector.config.credentials.clone(),
+        connector.config.domain.as_deref(),
+        selected_protocol,
+        server_name.clone(),
+        server_public_key,
+        kerberos_config,
+    )?;
+
+    loop {
+        let client_state = {
+            let mut generator = sequence.process_ts_request(ts_request);
+            resolve_generator(&mut generator, network_client)?
+        };
+
+        buf.clear();
+        let written = sequence.handle_process_result(client_state, buf)?;
+
+        if let Some(response_len) = written.size() {
+            let response = &buf[..response_len];
+            tracing::trace!(response_len, "Send response");
+            framed
+                .write_all(response)
+                .map_err(|error| ironrdp_connector::custom_err!("write all", error))?;
+        }
+
+        let Some(next_pdu_hint) = sequence.next_pdu_hint() else {
+            break;
+        };
+
+        tracing::debug!(
+            connector.state = connector.state.name(),
+            hint = ?next_pdu_hint,
+            "Wait for PDU"
+        );
+
+        let pdu = framed
+            .read_by_hint(next_pdu_hint)
+            .map_err(|error| ironrdp_connector::custom_err!("read frame by hint", error))?;
+
+        tracing::trace!(length = pdu.len(), "PDU received");
+
+        if let Some(next_request) = sequence.decode_server_message(&pdu)? {
+            ts_request = next_request;
+        } else {
+            break;
+        }
+    }
+
+    connector.mark_credssp_as_done();
+
+    Ok(())
+}
+
+/// Drive the CredSSP generator's network round trips to completion.
+///
+/// Copied from `ironrdp-blocking` 0.12 (private there).
+fn resolve_generator(
+    generator: &mut CredsspProcessGenerator<'_>,
+    network_client: &mut HttpNetworkClient,
+) -> Result<ClientState, ironrdp_connector::ConnectorError> {
+    use ironrdp_connector::ConnectorErrorKind;
+
+    let mut state = generator.start();
+
+    loop {
+        match state {
+            GeneratorState::Suspended(request) => {
+                let response = network_client
+                    .send(&request)
+                    .map_err(|error| ironrdp_connector::ConnectorError::new("network client send", ConnectorErrorKind::Credssp(error)))?;
+                state = generator.resume(Ok(response));
+            }
+            GeneratorState::Completed(client_state) => {
+                break client_state.map_err(|error| {
+                    ironrdp_connector::ConnectorError::new("CredSSP", ConnectorErrorKind::Credssp(error))
+                });
+            }
+        }
+    }
 }
 
 fn upgrade_tls(
@@ -1382,6 +1659,34 @@ mod tests {
         assert!(!flags.is_some_and(|flags| {
             flags.contains(MultiTransportFlags::TRANSPORT_TYPE_UDP_FECL)
         }));
+    }
+
+    /// Only a reliable-UDP request is taken up, and only when the sideband is
+    /// not switched off. The lossy variant has no implementation, so it is
+    /// declined even when the switch is on.
+    #[test]
+    fn udp_sideband_only_takes_up_reliable_requests() {
+        use ironrdp_pdu::rdp::headers::{BasicSecurityHeader, BasicSecurityHeaderFlags};
+        use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, RequestedProtocol};
+
+        fn request(protocol: RequestedProtocol) -> MultitransportRequestPdu {
+            MultitransportRequestPdu {
+                security_header: BasicSecurityHeader {
+                    flags: BasicSecurityHeaderFlags::TRANSPORT_REQ,
+                },
+                request_id: 1,
+                requested_protocol: protocol,
+                security_cookie: [0xAB; 16],
+            }
+        }
+
+        let reliable = request(RequestedProtocol::UdpFecR);
+        let lossy = request(RequestedProtocol::UdpFecL);
+
+        assert!(udp::accept_reliable_udp(&reliable, true));
+        assert!(!udp::accept_reliable_udp(&reliable, false), "the kill-switch must refuse reliable UDP");
+        assert!(!udp::accept_reliable_udp(&lossy, true), "lossy UDP has no implementation");
+        assert!(!udp::accept_reliable_udp(&lossy, false));
     }
 
     /// The default H.264 advertisement must match mstsc: AVC420 through `V8_1`

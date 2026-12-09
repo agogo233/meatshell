@@ -165,6 +165,12 @@ ironrdp-dvc = "0.10"
 ironrdp-egfx = { version = "0.5", features = ["openh264-bundled"] }
 ironrdp-graphics = "0.11"
 ironrdp-pdu = "0.11"
+# RDP-UDP（MS-RDPEUDP2）连接参数（MTU、窗口）：可靠 UDP 侧带的默认值。
+ironrdp-rdpeudp = "0.1"
+# RDP-UDP（MS-RDPEUDP2）：服务器发起 multitransport 时走可靠 UDP 传图形，
+# 绕开 TCP 在 VPN 隧道里的拥塞控制与队头阻塞。rustls-ring 与既有 rustls
+# 同源；ice（STUN/TURN）用不到，不启用。
+ironrdp-rdpeudp-tokio = { version = "0.2", features = ["rustls-ring"] }
 ironrdp-session = "0.13"
 sspi = "0.23"
 # TLS for the RDP transport, and the X.509 parse that hands CredSSP the server's

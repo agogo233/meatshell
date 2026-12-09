@@ -5,6 +5,9 @@ All notable changes are documented here. 本文件记录所有重要变更。
 
 ## [Unreleased]
 
+- **内置远程桌面在服务器支持时改用 RDP-UDP 传画面。** 系统自带远程桌面客户端（mstsc）的图形流量走 RDP-UDP（经 Soft-Sync 把 EGFX 图形通道搬上可靠 UDP 隧道），而内置客户端此前只走纯 TCP：经 VPN（本身是 UDP 隧道）连接时被双重拥塞控制与队头阻塞压到个位数字帧率。现在服务器发起多传输（Multitransport）请求并给出可靠 UDP 时，内置客户端会自建 UDP 侧带（RDPEUDP2 + TLS + RDPEMT），Soft-Sync 完成后把图形通道切到 UDP；若服务器不支持、UDP 侧带建立失败，或设置了 `MEATSHELL_RDP_UDP=0`，则自动回落到既有的纯 TCP 路径，连接行为不变。
+- **The built-in remote desktop now carries graphics over RDP-UDP when the server supports it.** The system RDP client (mstsc) ships its graphics over RDP-UDP (Soft-Sync moves the EGFX graphics channel onto a reliable-UDP tunnel), while the built-in client was TCP-only: over a VPN (itself a UDP tunnel) it was squeezed to single-digit frame rates by double congestion control and head-of-line blocking. Now, when the server issues a multitransport request offering reliable UDP, the built-in client opens a UDP sideband (RDPEUDP2 + TLS + RDPEMT) and, after Soft-Sync, switches the graphics channel to UDP. If the server does not support it, the sideband fails to establish, or `MEATSHELL_RDP_UDP=0` is set, it falls back to the existing TCP-only path with no change in connection behaviour.
+
 - **SFTP 本地收藏与最近目录现在能跨重启保留。** 此前本分支在上游重构合并时漏掉了这条链路：本地窗格里加的书签和最近打开的目录只活在当前进程内，重启即丢，旧配置里已有的收藏也不会显示。现在启动时读回、退出时保存，与上游一致。
 - **Local SFTP bookmarks and recent folders now survive a restart.** This fork lost that chain during the upstream refactor merge: the bookmarks and recently opened folders of the local pane lived only in the running process, so they vanished on restart and collections stored by older configs never showed up. They are now restored on startup and saved on exit, matching upstream.
 
