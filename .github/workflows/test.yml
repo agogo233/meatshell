@@ -74,9 +74,22 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     continue-on-error: true
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # The full debug build of every test binary can exhaust the runner's
+      # ~14 GB free disk, which kills the runner agent mid-job ("hosted
+      # runner lost communication"). Free the preinstalled bloat first.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          sudo docker image prune -af || true
+          sudo apt-get clean || true
+          df -h /
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -87,7 +100,7 @@ jobs:
       - name: Run full test suite
         run: |
           set -o pipefail
-          cargo test --locked 2>&1 | tee test_full.log
+          cargo test --locked --no-fail-fast 2>&1 | tee test_full.log
       - name: Summarize failures
         if: always()
         run: |
@@ -104,6 +117,11 @@ jobs:
               tail -40 test_full.log
               echo '```'
             fi
+            echo
+            echo '## disk after test run'
+            echo '```'
+            df -h /
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           grep -E '^test .+ FAILED' test_full.log | sed 's/ \.\.\. FAILED//' | head -10 \
             | while read -r t; do echo "::error title=full-tests::$t"; done
