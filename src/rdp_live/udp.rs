@@ -43,7 +43,7 @@ pub(crate) fn accept_reliable_udp(request: &MultitransportRequestPdu, udp_enable
 pub(crate) struct UdpTunnel {
     _runtime: tokio::runtime::Runtime,
     recv: mpsc::Receiver<Vec<u8>>,
-    send: mpsc::Sender<Vec<u8>>,
+    send: tokio::sync::mpsc::Sender<Vec<u8>>,
 }
 
 impl UdpTunnel {
@@ -108,8 +108,13 @@ impl UdpTunnel {
         // Two background tasks bridge the async tunnel to this blocking thread:
         // one pulls higher-layer DVC payloads out, the other pushes the replies
         // back in. Both run on the single-thread runtime held below.
+        //
+        // The pull side is a std channel: the session thread drains it with a
+        // non-blocking `try_recv`, and the unbounded send never actually blocks
+        // the worker. The push side is a tokio channel: the session thread feeds
+        // it with a blocking-safe `try_send`, and the task awaits `recv()`.
         let (recv_tx, recv_rx) = mpsc::channel();
-        let (send_tx, send_rx) = mpsc::channel();
+        let (send_tx, send_rx) = tokio::sync::mpsc::channel(256);
         runtime.spawn(async move {
             while let Some(payload) = transport.recv().await {
                 if recv_tx.send(payload).is_err() {
@@ -139,7 +144,12 @@ impl UdpTunnel {
     }
 
     /// Push a DVC reply back through the tunnel.
+    ///
+    /// The bridge channel is bounded; if it is momentarily full the reply is
+    /// dropped and logged rather than stalling the session thread.
     pub(crate) fn send(&self, payload: Vec<u8>) {
-        let _ = self.send.send(payload);
+        if self.send.try_send(payload).is_err() {
+            tracing::warn!("rdp-udp: reply dropped, sideband is backlogged");
+        }
     }
 }

@@ -39,6 +39,7 @@ use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use sspi::credssp::ClientState;
 use sspi::generator::GeneratorState;
+use sspi::network_client::NetworkClient;
 
 use crate::i18n::t;
 
