@@ -841,6 +841,9 @@ pub(crate) fn open_window(
         window.set_sftp_local_show_hidden(s.sftp_local_show_hidden());
         window.set_sftp_local_sort_key(s.sftp_local_sort_key().into());
         window.set_sftp_local_sort_dir(s.sftp_local_sort_dir());
+        let places = s.local_places();
+        window.set_local_bookmarks(super::sftp_places::string_model(&places.bookmarks));
+        window.set_local_recent(super::sftp_places::string_model(&places.recent));
         let columns = s.sftp_visible_columns();
         window.set_sftp_show_type(columns.iter().any(|column| column == "type"));
         window.set_sftp_show_size(columns.iter().any(|column| column == "size"));

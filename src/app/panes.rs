@@ -41,6 +41,13 @@ pub(crate) fn save_layout(
     s.set_sftp_local_show_hidden(win.get_sftp_local_show_hidden());
     s.set_sftp_local_sort_key(&win.get_sftp_local_sort_key().to_string());
     s.set_sftp_local_sort_dir(win.get_sftp_local_sort_dir());
+    // Local bookmarks / recent folders (#532); the Slint models are the live
+    // copy, the config only needs them on close.
+    let places = crate::config::LocalPlaces {
+        bookmarks: sftp_local::model_strings(&win.get_local_bookmarks()),
+        recent: sftp_local::model_strings(&win.get_local_recent()),
+    };
+    s.update_local_places(|stored| *stored = places);
     s.set_quick_panel_open(win.get_quick_panel_open());
     s.set_quick_panel_collapsed(win.get_quick_panel_collapsed());
     s.set_quick_panel_width(win.get_quick_panel_width());
