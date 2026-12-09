@@ -67,3 +67,22 @@ jobs:
             libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libgtk-3-dev libudev-dev
       - name: Build with all features (compile-only, no tests)
         run: cargo build --locked
+
+  full-tests:
+    # Discovery mode for the long-unrun app + UI test set; flip
+    # continue-on-error off once the reported failures are triaged.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake \
+            libfontconfig1-dev libfreetype6-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libgtk-3-dev libudev-dev
+      - name: Run full test suite
+        run: cargo test --locked
