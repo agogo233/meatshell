@@ -24,7 +24,7 @@ use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_displaycontrol::pdu::MonitorLayoutEntry;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_pdu::geometry::{InclusiveRectangle, Rectangle as _};
-use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
+use ironrdp_pdu::gcc::{ConnectionType, KeyboardType, MultiTransportFlags};
 use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use ironrdp_pdu::input::mouse::PointerFlags;
 use ironrdp_pdu::input::MousePdu;
@@ -1035,7 +1035,17 @@ fn connector_config(config: &Config) -> ironrdp_connector::Config {
         compression_type: None::<CompressionType>,
         enable_server_pointer: true,
         pointer_software_rendering: true,
-        multitransport_flags: None,
+        // Advertise reliable UDP multitransport with Soft-Sync, or a willing
+        // server never sends its Initiate Multitransport Request and the
+        // session stays TCP-only — the single-digit-fps path over a VPN.
+        // ironrdp-blocking 0.12 still declines the request (E_ABORT), which
+        // MS-RDPBCGR 3.2.5.15.1 allows, so this only makes the server's UDP
+        // support visible in the connection log; wiring the actual transport
+        // comes later. FECR only: the lossy variant has no implementation in
+        // the RDP-UDP crates.
+        multitransport_flags: Some(
+            MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR | MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP,
+        ),
         support_dyn_vc_gfx_protocol: config.gfx,
     }
 }
@@ -1344,6 +1354,34 @@ mod tests {
         assert!(
             connector_config(&Config { gfx: true, ..base }).support_dyn_vc_gfx_protocol
         );
+    }
+
+    /// Without the multitransport GCC block a willing server never sends its
+    /// Initiate Multitransport Request, and the session stays on the TCP-only
+    /// path. Reliable UDP plus Soft-Sync is what a Windows server needs to see.
+    #[test]
+    fn multitransport_flags_advertise_reliable_udp_and_soft_sync() {
+        let base = Config {
+            host: "host".into(),
+            port: 3389,
+            user: "user".into(),
+            domain: String::new(),
+            password: "password".into(),
+            width: 800,
+            height: 600,
+            gfx: false,
+            avc444: false,
+        };
+        let flags = connector_config(&base).multitransport_flags;
+        assert!(flags.is_some_and(|flags| {
+            flags.contains(MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR)
+                && flags.contains(MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP)
+        }));
+        // FECR only: the lossy variant has no implementation in the RDP-UDP
+        // crates, so advertising it would invite requests we must decline.
+        assert!(!flags.is_some_and(|flags| {
+            flags.contains(MultiTransportFlags::TRANSPORT_TYPE_UDP_FECL)
+        }));
     }
 
     /// The default H.264 advertisement must match mstsc: AVC420 through `V8_1`
