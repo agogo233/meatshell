@@ -28,9 +28,8 @@ fn native(sessions: Vec<Session>) -> String {
 }
 
 /// Legacy portable-export fixture (`meatshell_export: 1`, plaintext fields).
-/// The fixed-key writer (`ConfigStore::export_json`) was removed — the UI
-/// exports Argon2id bundles now — but `import_json` still READS this format,
-/// so the round-trip tests build fixtures by hand.
+/// `import_json` READS this format, so the round-trip tests build fixtures
+/// by hand.
 fn legacy_export(sessions: Vec<Session>) -> String {
     serde_json::json!({"meatshell_export": 1, "sessions": sessions}).to_string()
 }

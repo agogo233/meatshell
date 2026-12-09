@@ -39,7 +39,7 @@ fn main() {
     // Bundle the gettext `.po` translations under `lang/` so the UI's `@tr(...)`
     // strings can switch language at runtime via slint::select_bundled_translation.
     // `lang/<lc>/LC_MESSAGES/meatshell.po` provides other locales.  No per-
-    // component context, so msgids are the raw English source strings.
+    // component context, so msgids are the raw source strings (Chinese).
     println!("cargo:rerun-if-changed=lang");
     // The slint compiler only emits rerun-if-changed for the entry point
     // (ui/app.slint); its imports (session_dialog.slint, …) are NOT tracked,

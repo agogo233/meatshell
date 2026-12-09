@@ -721,9 +721,9 @@ impl ConfigStore {
     const ENC_PREFIX: &'static str = "enc:v1:";
 
     /// Marks a password encrypted with the **portable export key** (issue #46).
-    /// Legacy read-only format: the writer (`export_json`) is gone — the UI
-    /// exports Argon2id portable bundles (`on_export_sessions`), and the fixed
-    /// key is kept solely so old `enc:exp:v1:` files still import and load.
+    /// Legacy format kept for the fixed-key JSON export (`export_json`); the
+    /// UI's portable bundle uses Argon2id instead, but old `enc:exp:v1:`
+    /// files still import and load.
     const EXPORT_PREFIX: &'static str = "enc:exp:v1:";
 
     /// Fixed 32-byte key used by the legacy portable export format (#46).
