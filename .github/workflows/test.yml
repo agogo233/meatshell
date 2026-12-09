@@ -85,4 +85,26 @@ jobs:
             libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libgl1-mesa-dev libegl1-mesa-dev libgtk-3-dev libudev-dev
       - name: Run full test suite
-        run: cargo test --locked
+        run: |
+          set -o pipefail
+          cargo test --locked 2>&1 | tee test_full.log
+      - name: Summarize failures
+        if: always()
+        run: |
+          [ -f test_full.log ] || exit 0
+          {
+            echo "## full-tests failed tests"
+            grep -E '^test .+ FAILED' test_full.log | sed 's/ \.\.\. FAILED//'
+            echo
+            echo "total: $(grep -cE '^test .+ FAILED' test_full.log || true)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^test .+ FAILED' test_full.log | sed 's/ \.\.\. FAILED//' | head -10 \
+            | while read -r t; do echo "::error title=full-tests::$t"; done
+      - name: Upload full test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: full-tests-log
+          path: test_full.log
+          retention-days: 7
+          if-no-files-found: ignore
