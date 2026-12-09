@@ -72,7 +72,7 @@ jobs:
     # Discovery mode for the long-unrun app + UI test set; flip
     # continue-on-error off once the reported failures are triaged.
     runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
@@ -93,13 +93,21 @@ jobs:
         run: |
           [ -f test_full.log ] || exit 0
           {
-            echo "## full-tests failed tests"
-            grep -E '^test .+ FAILED' test_full.log | sed 's/ \.\.\. FAILED//'
-            echo
-            echo "total: $(grep -cE '^test .+ FAILED' test_full.log || true)"
+            echo "## full-tests failures"
+            if grep -qE '^test .+ FAILED' test_full.log; then
+              grep -E '^test .+ FAILED' test_full.log | sed 's/ \.\.\. FAILED//'
+              echo
+              echo "total failed: $(grep -cE '^test .+ FAILED' test_full.log || true)"
+            else
+              echo "no FAILED test lines; last 40 log lines:"
+              echo '```'
+              tail -40 test_full.log
+              echo '```'
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
           grep -E '^test .+ FAILED' test_full.log | sed 's/ \.\.\. FAILED//' | head -10 \
             | while read -r t; do echo "::error title=full-tests::$t"; done
+          exit 0
       - name: Upload full test log
         if: always()
         uses: actions/upload-artifact@v4
