@@ -13,6 +13,8 @@
 //! only the data received on the transport it was opened on.
 
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ironrdp_core::{decode, encode_vec};
 use ironrdp_pdu::rdp::autodetect::{
@@ -21,7 +23,7 @@ use ironrdp_pdu::rdp::autodetect::{
 };
 use ironrdp_rdpemt::TunnelSubHeader;
 
-use tracing::debug;
+use tracing::{debug, trace};
 
 /// The `timeDelta` a bandwidth result reports when no timed window exists,
 /// and the floor for one that does: the server divides `byteCount * 8` by it
@@ -30,6 +32,90 @@ use tracing::debug;
 ///
 /// [\[MS-RDPBCGR\] 3.3.5.14]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/b716fd9a-5a0b-4970-b5d0-f1be451408b7
 const UNMEASURABLE_INTERVAL_MS: u32 = 1;
+
+/// How often the aggregated probe telemetry is flushed to the log.
+const PROBE_LOG_WINDOW_MS: u128 = 3000;
+
+/// Aggregated auto-detect telemetry, flushed every [`PROBE_LOG_WINDOW_MS`].
+///
+/// A busy tunnel answers dozens of probes per second; a line per probe would
+/// bury the session's own logs. The counts and the most recent bandwidth
+/// sample carry the same diagnostic value in one line every three seconds.
+#[derive(Debug)]
+struct ProbeTelemetry {
+    answered: u64,
+    unanswered: u64,
+    stray_stops: u64,
+    last_time_delta_ms: u32,
+    last_byte_count: u32,
+    last_unanswered: Option<String>,
+    window_started_ms: u128,
+}
+
+static PROBE_TELEMETRY: Mutex<ProbeTelemetry> = Mutex::new(ProbeTelemetry {
+    answered: 0,
+    unanswered: 0,
+    stray_stops: 0,
+    last_time_delta_ms: 0,
+    last_byte_count: 0,
+    last_unanswered: None,
+    window_started_ms: 0,
+});
+
+fn epoch_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0)
+}
+
+/// Folds one probe into the telemetry and flushes a summary when the window is up.
+fn note_probe(response: Option<&AutoDetectResponse>, request: &AutoDetectRequest) {
+    let now = epoch_ms();
+    let Ok(mut telemetry) = PROBE_TELEMETRY.lock() else {
+        return;
+    };
+    match response {
+        Some(AutoDetectResponse::BandwidthMeasureResults {
+            time_delta_ms,
+            byte_count,
+            ..
+        }) => {
+            telemetry.answered += 1;
+            telemetry.last_time_delta_ms = *time_delta_ms;
+            telemetry.last_byte_count = *byte_count;
+        }
+        Some(_) => telemetry.answered += 1,
+        None => {
+            telemetry.unanswered += 1;
+            telemetry.last_unanswered = Some(format!("{request:?}"));
+        }
+    }
+    if now.saturating_sub(telemetry.window_started_ms) < PROBE_LOG_WINDOW_MS {
+        return;
+    }
+    telemetry.window_started_ms = now;
+    let answered = std::mem::take(&mut telemetry.answered);
+    let unanswered = std::mem::take(&mut telemetry.unanswered);
+    let stray_stops = std::mem::take(&mut telemetry.stray_stops);
+    let last_unanswered = telemetry.last_unanswered.take();
+    debug!(
+        answered,
+        unanswered,
+        stray_stops,
+        last_time_delta_ms = telemetry.last_time_delta_ms,
+        last_byte_count = telemetry.last_byte_count,
+        last_unanswered = last_unanswered.as_deref().unwrap_or(""),
+        "rdp-udp: auto-detect probe summary"
+    );
+}
+
+/// Counts a stop that arrived without a matching open window.
+fn note_stray_stop() {
+    if let Ok(mut telemetry) = PROBE_TELEMETRY.lock() {
+        telemetry.stray_stops += 1;
+    }
+}
 
 /// Answers RTT probes and continuous reliable-UDP bandwidth measurements on
 /// one transport.
@@ -91,15 +177,17 @@ impl AutoDetectResponder {
                         measurement.bytes,
                     ),
                     (Some(measurement), None) => {
-                        debug!(
+                        trace!(
                             dropped_bytes = measurement.bytes,
                             "bandwidth measure stop arrived with no arrival time although its \
                              window was open; dropping the accumulated count"
                         );
+                        note_stray_stop();
                         (UNMEASURABLE_INTERVAL_MS, 0)
                     }
                     (None, _) => {
-                        debug!("bandwidth measure stop arrived with no open window; reporting no measurement");
+                        trace!("bandwidth measure stop arrived with no open window; reporting no measurement");
+                        note_stray_stop();
                         (UNMEASURABLE_INTERVAL_MS, 0)
                     }
                 };
@@ -110,12 +198,10 @@ impl AutoDetectResponder {
                     byte_count,
                 })
             }
-            request => {
-                // Connect-time and lossy-transport measurements, and Network
-                // Characteristics Results, which need no answer.
-                debug!(?request, "not answering auto-detect request");
-                None
-            }
+            // Connect-time and lossy-transport measurements, and Network
+            // Characteristics Results, need no answer. The aggregated summary
+            // reports them instead of a line per probe.
+            _ => None,
         }
     }
 }
@@ -163,10 +249,10 @@ pub(crate) fn sub_header_reply(
         debug!("rdp-udp: ignoring RTT probe on the tunnel sub-header");
         return None;
     }
-    let response = responder.respond(request, Some(std::time::Instant::now()))?;
-    let mut encoded = encode_vec(&response).ok()?;
+    let response = responder.respond(request.clone(), Some(std::time::Instant::now()));
+    note_probe(response.as_ref(), &request);
+    let mut encoded = encode_vec(&response?).ok()?;
     let data = encoded.split_off(2);
-    debug!("rdp-udp: auto-detect probe answered");
     Some(data)
 }
 
