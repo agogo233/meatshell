@@ -12,10 +12,12 @@
 //! Each transport keeps its own responder, because a bandwidth window counts
 //! only the data received on the transport it was opened on.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use ironrdp_core::{decode, encode_vec};
 use ironrdp_pdu::rdp::autodetect::{
     AutoDetectRequest, AutoDetectResponse, BW_RESULTS_CONTINUOUS, BW_START_RELIABLE_UDP,
-    BW_STOP_RELIABLE_UDP,
+    BW_STOP_RELIABLE_UDP, TYPE_ID_AUTODETECT_REQUEST, TYPE_ID_AUTODETECT_RESPONSE,
 };
 use ironrdp_rdpemt::TunnelSubHeader;
 
@@ -121,26 +123,51 @@ impl AutoDetectResponder {
 /// Decode one RDPEMT sub-header and build the bytes that answer it, ready to
 /// ride back as an `AutoDetectResponse` sub-header.
 ///
-/// The sub-header's payload is the bare auto-detect structure: the same
-/// fields that sit under the security header over TCP, without the header
-/// itself, per [\[MS-RDPEMT\] 2.2.1.1.1].
+/// The sub-header's own `SubHeaderLength`/`SubHeaderType` bytes double as the
+/// auto-detect structure's `headerLength`/`headerTypeId` ([\[MS-RDPEMT\]
+/// 2.2.1.1.1]), so `SubHeaderData` starts at `sequenceNumber`: the two-byte
+/// header has to be put back before decoding and taken off before replying.
+/// RTT probes use the main channel, not the tunnel, and are ignored here.
 ///
 /// [\[MS-RDPEMT\] 2.2.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemt/e28c9590-4f8e-4a39-84f6-a2b2a15f45c4
 pub(crate) fn sub_header_reply(
     responder: &mut AutoDetectResponder,
     sub_header: &TunnelSubHeader,
 ) -> Option<Vec<u8>> {
-    let request = match decode::<AutoDetectRequest>(&sub_header.data) {
+    static LOGGED_SUB_HEADERS: AtomicU8 = AtomicU8::new(0);
+    let header_length = u8::try_from(sub_header.wire_size()).ok()?;
+    if LOGGED_SUB_HEADERS
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |seen| (seen < 4).then_some(seen + 1))
+        .is_ok()
+    {
+        debug!(
+            header_length,
+            data = format!("{:02x?}", sub_header.data),
+            "rdp-udp: auto-detect sub-header wire bytes"
+        );
+    }
+
+    let mut request_bytes = Vec::with_capacity(sub_header.data.len() + 2);
+    request_bytes.push(header_length);
+    request_bytes.push(TYPE_ID_AUTODETECT_REQUEST);
+    request_bytes.extend_from_slice(&sub_header.data);
+
+    let request = match decode::<AutoDetectRequest>(&request_bytes) {
         Ok(request) => request,
         Err(error) => {
             debug!(?error, "rdp-udp: auto-detect sub-header is not a decodable request; ignoring it");
             return None;
         }
     };
+    if matches!(request, AutoDetectRequest::RttRequest { .. }) {
+        debug!("rdp-udp: ignoring RTT probe on the tunnel sub-header");
+        return None;
+    }
     let response = responder.respond(request, Some(std::time::Instant::now()))?;
-    let bytes = encode_vec(&response).ok()?;
+    let encoded = encode_vec(&response).ok()?;
+    let data = encoded.split_off(2);
     debug!("rdp-udp: auto-detect probe answered");
-    Some(bytes)
+    Some(data)
 }
 
 #[cfg(test)]
@@ -228,29 +255,67 @@ mod tests {
     }
 
     #[test]
-    fn a_sub_header_round_trips_through_wire_bytes() {
-        // The sub-header carries the bare request, exactly the bytes the
-        // server puts in the SubHeaderData field, not the TCP-wrapped PDU.
-        let request = AutoDetectRequest::rtt_continuous(5);
-        let data = encode_vec(&request).expect("encode the request");
+    fn a_bandwidth_stop_round_trips_through_wire_bytes() {
+        // SubHeaderData starts at sequenceNumber: the sub-header length/type
+        // bytes stand in for the auto-detect structure's two-byte header.
+        let request = AutoDetectRequest::bw_stop_continuous(5);
+        let data = encode_vec(&request).expect("encode the request").split_off(2);
         let header = TunnelSubHeader {
             sub_header_type: SubHeaderType::AutoDetectRequest,
             data,
         };
 
         let mut responder = AutoDetectResponder::default();
-        let reply = sub_header_reply(&mut responder, &header).expect("the probe is answered");
+        let reply = sub_header_reply(&mut responder, &header).expect("the stop is answered");
 
-        let decoded = decode::<AutoDetectResponse>(&reply).expect("the reply is a bare response");
+        let mut response_bytes = vec![0x0E, TYPE_ID_AUTODETECT_RESPONSE];
+        response_bytes.extend_from_slice(&reply);
+        let decoded =
+            decode::<AutoDetectResponse>(&response_bytes).expect("the reply is a bare response");
         assert!(matches!(
             decoded,
-            AutoDetectResponse::RttResponse { sequence_number: 5 }
+            AutoDetectResponse::BandwidthMeasureResults {
+                sequence_number: 5,
+                response_type: BW_RESULTS_CONTINUOUS,
+                ..
+            }
         ));
     }
 
     #[test]
+    fn a_bandwidth_answer_is_bare_sub_header_data() {
+        let request = AutoDetectRequest::bw_stop_continuous(6);
+        let data = encode_vec(&request).expect("encode the request").split_off(2);
+        let header = TunnelSubHeader {
+            sub_header_type: SubHeaderType::AutoDetectRequest,
+            data,
+        };
+
+        let mut responder = AutoDetectResponder::default();
+        let reply = sub_header_reply(&mut responder, &header).expect("the stop is answered");
+        assert_eq!(reply.len(), 12);
+        assert_eq!(&reply[0..2], &6u16.to_le_bytes());
+        assert_eq!(&reply[2..4], &BW_RESULTS_CONTINUOUS.to_le_bytes());
+        assert_eq!(&reply[4..8], &UNMEASURABLE_INTERVAL_MS.to_le_bytes());
+        assert_eq!(&reply[8..12], &0u32.to_le_bytes());
+    }
+
+    #[test]
+    fn an_rtt_probe_on_the_tunnel_is_ignored() {
+        let request = AutoDetectRequest::rtt_continuous(7);
+        let data = encode_vec(&request).expect("encode the request").split_off(2);
+        let header = TunnelSubHeader {
+            sub_header_type: SubHeaderType::AutoDetectRequest,
+            data,
+        };
+
+        let mut responder = AutoDetectResponder::default();
+        assert!(sub_header_reply(&mut responder, &header).is_none());
+    }
+
+    #[test]
     fn a_malformed_sub_header_is_ignored() {
-        // Shorter than the 4-byte header every request starts with.
+        // Shorter than the sequenceNumber + requestType every request starts with.
         let header = TunnelSubHeader {
             sub_header_type: SubHeaderType::AutoDetectRequest,
             data: vec![0, 0, 0],
