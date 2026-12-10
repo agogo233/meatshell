@@ -343,6 +343,9 @@ fn session_loop(
     // cannot be decoded until it has run to the end.
     let mut reactivation: Option<ironrdp_connector::connection_activation::ConnectionActivationSequence> =
         None;
+    // Log the Soft-Sync tunnel switch once per connection, so a tunnel failure has a time
+    // anchor: when the switch was observed and how long before the first failed payload.
+    let mut udp_switch_logged = false;
 
     loop {
         // Input first: a keystroke typed now should not wait for the next frame.
@@ -421,6 +424,12 @@ fn session_loop(
         // switch has been observed.
         if let Some(udp) = &udp {
             if stage.reliable_udp_dvc_tunnel_in_use() {
+                if !udp_switch_logged {
+                    udp_switch_logged = true;
+                    tracing::info!(
+                        "rdp: RDP-UDP soft-sync in effect; DVC payloads drain on the tunnel"
+                    );
+                }
                 let (terminated, processed) = process_udp_payloads(udp, &mut stage, &mut image, meter)?;
                 if processed {
                     let (painted, resized) = copy_damage(&mut stage, &mut image, frame);
@@ -829,9 +838,37 @@ fn process_udp_payloads(
     while let Some(payload) = udp.try_recv() {
         processed = true;
         meter.took(payload.len());
-        let (batch, outputs) = stage
-            .process_dvc_tunnel(image, SoftSyncTunnelType::RELIABLE_UDP, &payload)
-            .map_err(|error| format!("{}: {error}", t("无法解析远程画面", "cannot decode the remote screen")))?;
+        let (batch, outputs) =
+            match stage.process_dvc_tunnel(image, SoftSyncTunnelType::RELIABLE_UDP, &payload) {
+                Ok(value) => value,
+                Err(error) => {
+                    // 诊断：`{error}` 只有 Display 首层（`[payload error] PDU error`），子因藏在 source 链里
+                    // （通道未选中 / PDU 解码失败 / 管线语义，各自文案不同）。首 32 字节 hex 给出 PDU 类型
+                    // （byte0）与 Data/Create 的 channelId（byte12-15），用来对照本连接打开的通道。
+                    let mut chain = vec![error.to_string()];
+                    let mut source = std::error::Error::source(&error);
+                    while let Some(cause) = source {
+                        chain.push(cause.to_string());
+                        source = std::error::Error::source(cause);
+                    }
+                    let head_hex = payload
+                        .iter()
+                        .take(32)
+                        .map(|b| format!("{:02x}", *b))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    tracing::warn!(
+                        payload_len = payload.len(),
+                        head_hex = %head_hex,
+                        error_chain = %chain.join(" | "),
+                        "rdp: RDP-UDP DVC tunnel payload failed to process"
+                    );
+                    return Err(format!(
+                        "{}: {error}",
+                        t("无法解析远程画面", "cannot decode the remote screen")
+                    ));
+                }
+            };
         // Replies stay unframed on the tunnel: encode each and hand it to the
         // sideband rather than the main connection.
         for message in batch.messages() {
