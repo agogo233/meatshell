@@ -117,6 +117,14 @@ impl UdpTunnel {
         let (send_tx, mut send_rx) = tokio::sync::mpsc::channel(256);
         runtime.spawn(async move {
             while let Some(payload) = transport.recv().await {
+                // A zero-length higher-layer payload is not a DVC PDU (those
+                // are at least one byte): it is an RDPEMT frame carrying only
+                // sub-headers, such as the auto-detect exchange the server
+                // starts right after the tunnel comes up. Skipping it limits
+                // the queue to payloads the session can actually decode.
+                if payload.is_empty() {
+                    continue;
+                }
                 if recv_tx.send(payload).is_err() {
                     break;
                 }
