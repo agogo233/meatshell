@@ -846,21 +846,31 @@ fn process_udp_payloads(
     let mut processed = false;
     let mut count = 0usize;
     let mut drain_bytes = 0usize;
-    // The first drained PDU of this drain: (cmd, channelId, len). cmd is the
-    // high nibble of byte0; for the Data/Create/Close family channelId is
-    // byte1 (the small-id width), so it names the channel the payload carries.
-    // For other PDU families (Capability/SoftSync) byte1 is a zero pad, so
-    // `channelId` is only meaningful for the Data/Create/Close family.
-    let mut first: Option<(u8, u8, usize)> = None;
+    let mut max_len = 0usize;
+    // Which channels' DVC traffic is actually riding the tunnel: a per-channel
+    // histogram over this drain. The channel id sits at byte1 for the PDU
+    // families that carry one (cmd 1,2,3,4,6,7 — the high nibble of byte0);
+    // Capability/SoftSync (5,8,9) carry no channel.
+    let mut chan_hist: [u32; 32] = [0; 32];
+    // Data-family payloads at or above this size are the graphics (H.264)
+    // payload, not control chatter.
+    const BIG: usize = 512;
+    let mut big_data = 0u32;
     while let Some(payload) = udp.try_recv() {
         processed = true;
         count += 1;
         drain_bytes += payload.len();
-        if first.is_none() {
-            if let Some(&b0) = payload.first() {
-                let cmd = (b0 >> 4) & 0x0f;
-                let channel = payload.get(1).copied().unwrap_or(0);
-                first = Some((cmd, channel, payload.len()));
+        max_len = max_len.max(payload.len());
+        if let Some(&b0) = payload.first() {
+            let cmd = (b0 >> 4) & 0x0f;
+            if matches!(cmd, 0x02 | 0x03 | 0x06 | 0x07) && payload.len() >= BIG {
+                big_data += 1;
+            }
+            if matches!(cmd, 0x01 | 0x02 | 0x03 | 0x04 | 0x06 | 0x07) {
+                let ch = usize::from(payload.get(1).copied().unwrap_or(0));
+                if ch < 32 {
+                    chan_hist[ch] += 1;
+                }
             }
         }
         meter.took(payload.len());
@@ -912,9 +922,8 @@ fn process_udp_payloads(
             }
         }
     }
-    // A rate-limited look at the tunnel's flow: is the graphics channel's data
-    // actually arriving on it, and is a drain producing pixels worth painting?
-    // `first` names the channel (e.g. the graphics one) when it is flowing.
+    // A rate-limited look at the tunnel's flow: which channels are riding it,
+    // and whether any large graphics payloads are among them (`big_data`).
     if count > 0 {
         use std::sync::atomic::{AtomicU64, Ordering};
         static LAST_FLOW_LOG: AtomicU64 = AtomicU64::new(0);
@@ -924,15 +933,19 @@ fn process_udp_payloads(
             .unwrap_or(0);
         if now_ms.saturating_sub(LAST_FLOW_LOG.load(Ordering::Relaxed)) >= 3000 {
             LAST_FLOW_LOG.store(now_ms, Ordering::Relaxed);
-            let (cmd, channel, len) = first.unwrap_or_default();
+            let channels = chan_hist
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| **c > 0)
+                .map(|(i, c)| format!("ch{i}x{c}"))
+                .collect::<Vec<_>>()
+                .join(" ");
             tracing::debug!(
                 count,
                 bytes = drain_bytes,
-                first_cmd = cmd,
-                // Meaningful only when first_cmd is the Data/Create/Close family
-                // (0x1-0x4, 0x6, 0x7); otherwise byte1 is a zero pad.
-                first_channel = channel,
-                first_len = len,
+                max_len,
+                big_data,
+                channels = %channels,
                 "rdp: RDP-UDP tunnel drain (per call)"
             );
         }
