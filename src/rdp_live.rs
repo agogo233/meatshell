@@ -449,20 +449,18 @@ fn session_loop(
                         "rdp: RDP-UDP soft-sync in effect; DVC payloads drain on the tunnel"
                     );
                 }
-                let (terminated, processed) = process_udp_payloads(udp, &mut stage, &mut image, meter)?;
-                if processed {
-                    let (painted, resized) = copy_damage(&mut stage, &mut image, frame);
-                    if let Some((width, height)) = resized {
-                        on_event(Event::Resized { width, height });
+                let (terminated, painted, resized) =
+                    process_udp_payloads(udp, &mut stage, &mut image, frame, meter)?;
+                if let Some((width, height)) = resized {
+                    on_event(Event::Resized { width, height });
+                }
+                if painted {
+                    if !first_tunnel_paint_logged {
+                        first_tunnel_paint_logged = true;
+                        tracing::debug!("rdp: RDP-UDP first tunnel-composited frame painted");
                     }
-                    if painted {
-                        if !first_tunnel_paint_logged {
-                            first_tunnel_paint_logged = true;
-                            tracing::debug!("rdp: RDP-UDP first tunnel-composited frame painted");
-                        }
-                        if pending.is_none() {
-                            pending = Some(std::time::Instant::now());
-                        }
+                    if pending.is_none() {
+                        pending = Some(std::time::Instant::now());
                     }
                 }
                 // The switch was observed and the sideband then died: the
@@ -908,17 +906,23 @@ fn write_error(error: std::io::Error) -> String {
 /// into the session image, and push the pipeline's replies back through the
 /// tunnel instead of the main connection.
 ///
-/// Returns `(terminated, processed)`: `terminated` when the server ended the
-/// session, `processed` when any payload was actually handled (the caller
-/// republishes the picture only then).
+/// Each payload is painted as soon as it is processed: the session clears its
+/// damage list at the start of every tunnel call, so painting only once after
+/// the whole batch would drop every frame completed before the last payload.
+///
+/// Returns `(terminated, painted, resized)`: `terminated` when the server ended
+/// the session, `painted` when any payload produced new pixels, and `resized`
+/// when the image changed shape underneath us.
 fn process_udp_payloads(
     udp: &UdpTunnel,
     stage: &mut ActiveStage,
     image: &mut DecodedImage,
+    frame: &Mutex<Frame>,
     meter: &Meter,
-) -> Result<(bool, bool), String> {
+) -> Result<(bool, bool, Option<(u16, u16)>), String> {
     let mut terminated = false;
-    let mut processed = false;
+    let mut painted = false;
+    let mut resized = None;
     let mut count = 0usize;
     let mut drain_bytes = 0usize;
     let mut max_len = 0usize;
@@ -932,7 +936,6 @@ fn process_udp_payloads(
     const BIG: usize = 512;
     let mut big_data = 0u32;
     while let Some(payload) = udp.try_recv() {
-        processed = true;
         count += 1;
         drain_bytes += payload.len();
         max_len = max_len.max(payload.len());
@@ -996,6 +999,11 @@ fn process_udp_payloads(
                 terminated = true;
             }
         }
+        let (chunk_painted, chunk_resized) = copy_damage(stage, image, frame);
+        painted |= chunk_painted;
+        if chunk_resized.is_some() {
+            resized = chunk_resized;
+        }
     }
     // A rate-limited look at the tunnel's flow: which channels are riding it,
     // and whether any large graphics payloads are among them (`big_data`).
@@ -1025,7 +1033,7 @@ fn process_udp_payloads(
             );
         }
     }
-    Ok((terminated, processed))
+    Ok((terminated, painted, resized))
 }
 
 /// Refresh the shared buffer for whatever the last call changed. Returns
