@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use ironrdp_core::{decode, encode_vec};
 use ironrdp_pdu::rdp::autodetect::{
     AutoDetectRequest, AutoDetectResponse, BW_RESULTS_CONTINUOUS, BW_START_RELIABLE_UDP,
-    BW_STOP_RELIABLE_UDP, TYPE_ID_AUTODETECT_REQUEST, TYPE_ID_AUTODETECT_RESPONSE,
+    BW_STOP_RELIABLE_UDP, TYPE_ID_AUTODETECT_REQUEST,
 };
 use ironrdp_rdpemt::TunnelSubHeader;
 
@@ -137,7 +137,7 @@ pub(crate) fn sub_header_reply(
     static LOGGED_SUB_HEADERS: AtomicU8 = AtomicU8::new(0);
     let header_length = u8::try_from(sub_header.wire_size()).ok()?;
     if LOGGED_SUB_HEADERS
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |seen| (seen < 4).then_some(seen + 1))
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |seen| (seen < 4).then_some(seen + 1))
         .is_ok()
     {
         debug!(
@@ -164,7 +164,7 @@ pub(crate) fn sub_header_reply(
         return None;
     }
     let response = responder.respond(request, Some(std::time::Instant::now()))?;
-    let encoded = encode_vec(&response).ok()?;
+    let mut encoded = encode_vec(&response).ok()?;
     let data = encoded.split_off(2);
     debug!("rdp-udp: auto-detect probe answered");
     Some(data)
@@ -173,6 +173,7 @@ pub(crate) fn sub_header_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ironrdp_pdu::rdp::autodetect::TYPE_ID_AUTODETECT_RESPONSE;
     use ironrdp_rdpemt::SubHeaderType;
 
     fn now() -> std::time::Instant {
