@@ -11,14 +11,25 @@
 //! code. `UdpTunnel` bridges the two with ordinary channels: a background task
 //! pulls higher-layer DVC payloads out of the tunnel, and another pushes the
 //! replies back in. The session loop just polls the bridge.
+//!
+//! The auto-detect probes the server starts right after the tunnel comes up
+//! ride RDPEMT sub-headers beside the payloads ([MS-RDPBCGR] 1.3.9). The
+//! crate passes them through and the application is expected to answer, so
+//! the pull task keeps an `AutoDetectResponder` and replies inline — a probe
+//! nobody answers leaves the server's bandwidth estimate for this transport
+//! stuck at a pessimistic default.
 
 use std::net::SocketAddr;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, RequestedProtocol};
+use ironrdp_rdpemt::{SubHeaderType, TunnelSubHeader};
 use ironrdp_rdpeudp::ConnectionConfig;
-use ironrdp_rdpeudp_tokio::{MultitransportBootstrap, UdpTlsConfig};
+use ironrdp_rdpeudp_tokio::{MultitransportBootstrap, TunnelMessage, UdpTlsConfig};
+
+use super::autodetect::{sub_header_reply, AutoDetectResponder};
 
 /// How long the whole sideband bootstrap (RDPEUDP2 + TLS + RDPEMT) may take
 /// before giving up and staying on TCP. The default per-phase timeouts inside
@@ -43,7 +54,10 @@ pub(crate) fn accept_reliable_udp(request: &MultitransportRequestPdu, udp_enable
 pub(crate) struct UdpTunnel {
     _runtime: tokio::runtime::Runtime,
     recv: mpsc::Receiver<Vec<u8>>,
-    send: tokio::sync::mpsc::Sender<Vec<u8>>,
+    send: tokio::sync::mpsc::Sender<TunnelMessage>,
+    /// Set by the pull task the moment it exits, so a death of the tunnel is
+    /// visible to the session without peeking the receive queue.
+    down: Arc<AtomicBool>,
 }
 
 impl UdpTunnel {
@@ -114,25 +128,70 @@ impl UdpTunnel {
         // the worker. The push side is a tokio channel: the session thread feeds
         // it with a blocking-safe `try_send`, and the task awaits `recv()`.
         let (recv_tx, recv_rx) = mpsc::channel();
-        let (send_tx, mut send_rx) = tokio::sync::mpsc::channel(256);
+        let (send_tx, mut send_rx) = tokio::sync::mpsc::channel::<TunnelMessage>(256);
+        // The pull task is the only reader of the tunnel. When it exits — the
+        // tunnel died, or the session took its receiver with it — the sideband
+        // is over, and the session needs to know that without a blocking read.
+        let down = Arc::new(AtomicBool::new(false));
+        let down_task = down.clone();
         runtime.spawn(async move {
-            while let Some(payload) = transport.recv().await {
-                // A zero-length higher-layer payload is not a DVC PDU (those
-                // are at least one byte): it is an RDPEMT frame carrying only
-                // sub-headers, such as the auto-detect exchange the server
-                // starts right after the tunnel comes up. Skipping it limits
-                // the queue to payloads the session can actually decode.
-                if payload.is_empty() {
-                    continue;
+            // A bandwidth window counts only what this tunnel delivered, so it
+            // lives here, next to the receipts.
+            let mut autodetect = AutoDetectResponder::default();
+            let sender = transport.sender();
+            let alive = loop {
+                match transport.recv_message().await {
+                    Some(message) => {
+                        // Auto-detect probes ride the sub-headers ([MS-RDPBCGR] 1.3.9);
+                        // the crate hands them to the application to answer.
+                        let mut replies: Vec<TunnelSubHeader> = Vec::new();
+                        for sub_header in &message.sub_headers {
+                            if sub_header.sub_header_type != SubHeaderType::AutoDetectRequest {
+                                continue;
+                            }
+                            if let Some(data) = sub_header_reply(&mut autodetect, sub_header) {
+                                replies.push(TunnelSubHeader {
+                                    sub_header_type: SubHeaderType::AutoDetectResponse,
+                                    data,
+                                });
+                            }
+                        }
+                        if !replies.is_empty() {
+                            if sender
+                                .send_message(TunnelMessage {
+                                    sub_headers: replies,
+                                    data: Vec::new(),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break false;
+                            }
+                        }
+                        autodetect.record_bytes(message.data.len());
+                        // A zero-length higher-layer payload is not a DVC PDU (those
+                        // are at least one byte): it is an RDPEMT frame that carried
+                        // only sub-headers, which the loop above has already answered.
+                        if message.data.is_empty() {
+                            continue;
+                        }
+                        if recv_tx.send(message.data).is_err() {
+                            // The session took its receiver with it: the tunnel is
+                            // done, and the session already knows it is too.
+                            break true;
+                        }
+                    }
+                    // The tunnel is over.
+                    None => break false,
                 }
-                if recv_tx.send(payload).is_err() {
-                    break;
-                }
+            };
+            if !alive {
+                down_task.store(true, Ordering::SeqCst);
             }
         });
         runtime.spawn(async move {
-            while let Some(payload) = send_rx.recv().await {
-                if sender.send(payload).await.is_err() {
+            while let Some(message) = send_rx.recv().await {
+                if sender.send_message(message).await.is_err() {
                     break;
                 }
             }
@@ -143,6 +202,7 @@ impl UdpTunnel {
             _runtime: runtime,
             recv: recv_rx,
             send: send_tx,
+            down,
         })
     }
 
@@ -151,13 +211,29 @@ impl UdpTunnel {
         self.recv.try_recv().ok()
     }
 
+    /// Whether the tunnel itself is over: the pull task sets this the moment it
+    /// exits because the sideband died (or its write pump did). An idle tunnel
+    /// keeps the flag clear, so this is a death signal, not a silence one.
+    pub(crate) fn is_disconnected(&self) -> bool {
+        self.down.load(Ordering::SeqCst)
+    }
+
     /// Push a DVC reply back through the tunnel.
     ///
-    /// The bridge channel is bounded; if it is momentarily full the reply is
-    /// dropped and logged rather than stalling the session thread.
+    /// The bridge channel is bounded; if it is full the reply is dropped and
+    /// logged rather than stalling the session thread.
     pub(crate) fn send(&self, payload: Vec<u8>) {
-        if self.send.try_send(payload).is_err() {
-            tracing::warn!("rdp-udp: reply dropped, sideband is backlogged");
+        if let Err(error) = self.send.try_send(TunnelMessage::from(payload)) {
+            match error {
+                tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                    tracing::warn!("rdp-udp: reply dropped, sideband is backlogged");
+                }
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                    // The write pump is gone: the sideband is down, and the
+                    // session should notice through `is_disconnected` as well.
+                    tracing::warn!("rdp-udp: reply dropped, the sideband is down");
+                }
+            }
         }
     }
 }

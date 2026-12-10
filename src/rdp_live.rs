@@ -33,6 +33,8 @@ use ironrdp_pdu::gcc::{ConnectionType, KeyboardType, MultiTransportFlags};
 use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use ironrdp_pdu::input::mouse::PointerFlags;
 use ironrdp_pdu::input::MousePdu;
+use ironrdp_core::encode_vec;
+use ironrdp_pdu::rdp::autodetect::AutoDetectRspPdu;
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
 use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
 use ironrdp_session::image::DecodedImage;
@@ -43,7 +45,9 @@ use sspi::network_client::NetworkClient;
 
 use crate::i18n::t;
 
+mod autodetect;
 mod udp;
+use self::autodetect::AutoDetectResponder;
 use self::udp::UdpTunnel;
 
 /// How long a socket read may block before the worker looks for input again.
@@ -90,6 +94,10 @@ pub(crate) struct Config {
     /// AVC444. Off means AVC420 only (the set mstsc negotiates); see
     /// [`GfxHandler::capabilities`] for why 444 must be asked for explicitly.
     pub(crate) avc444: bool,
+    /// Decline the reliable-UDP sideband outright. Set by the automatic
+    /// fallback after the sideband drops mid-session: the retry connects over
+    /// TCP, and only that one attempt is affected.
+    pub(crate) force_no_udp: bool,
 }
 
 /// The decoded desktop, shared between the worker (writing) and the UI (reading
@@ -113,6 +121,11 @@ pub(crate) enum Event {
     Resized { width: u16, height: u16 },
     /// A new frame is in the shared buffer.
     Frame,
+    /// The Soft-Sync'd sideband died after the switch: the tunnel is gone,
+    /// this attempt ends, and the tab reconnects with the reliable-UDP offer
+    /// declined. Only the immediate retry is affected — a later, fresh
+    /// attempt gets the tunnel again.
+    RetryTcpOnly,
     /// The far side ended the session on its own: it logged off, or the desktop
     /// was closed. This is not a failure — nothing went wrong on the wire — but
     /// the tab still has to stop showing a desktop that no longer exists.
@@ -349,6 +362,9 @@ fn session_loop(
     // Same, for the first time the tunnel drain actually painted pixels: proves the
     // graphics channel's data reached the compositor.
     let mut first_tunnel_paint_logged = false;
+    // Continuous auto-detect probes that arrive over TCP; the tunnel's own
+    // probes are answered inside the sideband, next to its receipts.
+    let mut tcp_autodetect = AutoDetectResponder::default();
 
     loop {
         // Input first: a keystroke typed now should not wait for the next frame.
@@ -401,7 +417,7 @@ fn session_loop(
             // The channel opens a moment after the logon, so a size asked for
             // too early waits for it instead of being dropped.
             if stage.display_control_ready() == Some(true) {
-                ask_for_size(&mut stage, &mut framed, width, height, meter)?;
+                ask_for_size(&mut stage, &mut framed, width, height, meter, udp.as_ref())?;
                 wanted = None;
             } else if wanted_at.elapsed() >= RESIZE_GIVE_UP {
                 // No Display Control on this server: the desktop keeps the size
@@ -449,6 +465,14 @@ fn session_loop(
                         }
                     }
                 }
+                // The switch was observed and the sideband then died: the
+                // graphics are stuck on a tunnel that no longer exists, and
+                // the only remedy is a fresh connection without it.
+                if udp_switch_logged && udp.is_disconnected() {
+                    tracing::info!("rdp: RDP-UDP sideband dropped after the Soft-Sync switch; falling back to TCP");
+                    on_event(Event::RetryTcpOnly);
+                    return Ok(End::TabGone);
+                }
                 if terminated {
                     publish_if_due(on_event, &mut pending, &mut last_push, meter, true);
                     return Ok(End::ServerClosed);
@@ -472,6 +496,9 @@ fn session_loop(
             Err(error) => return Err(format!("{}: {error}", t("连接已中断", "the connection was lost"))),
         };
         meter.took(payload.len());
+        // A bandwidth window counts only the data received on the transport it
+        // runs on, so the tunnel's receipts stay inside the sideband.
+        tcp_autodetect.record_bytes(payload.len());
 
         if let Some(sequence) = reactivation.as_mut() {
             let step = |sequence: &mut ironrdp_connector::connection_activation::ConnectionActivationSequence,
@@ -564,6 +591,20 @@ fn session_loop(
                     }
                 }
                 ActiveStageOutput::Terminate(_) => terminated = true,
+                // A network probe the application owes an answer to ([MS-RDPBCGR]
+                // 2.2.14): without one, the server's estimate of this
+                // connection's speed stays at a pessimistic default.
+                ActiveStageOutput::AutoDetect(request) => {
+                    if let Some(response) =
+                        tcp_autodetect.respond(request.clone(), Some(std::time::Instant::now()))
+                    {
+                        let Ok(bytes) = encode_vec(&AutoDetectRspPdu::new(response)) else {
+                            continue;
+                        };
+                        framed.write_all(&bytes).map_err(write_error)?;
+                        meter.sent(bytes.len());
+                    }
+                }
                 _ => {}
             }
         }
@@ -592,7 +633,12 @@ fn session_loop(
 /// server may not honour the request, and `pending` is spent only when the
 /// acknowledgement arrives.
 ///
-/// A server without the Display Control channel makes `encode_resize` return
+/// The Display Control channel may already be riding the RDP-UDP tunnel after
+/// a Soft-Sync switch, so the request is routed to the transport the channel
+/// was moved to instead of always over TCP; a channel that cannot be reached
+/// the way it was offered is a reason to keep the size, not to end the session.
+///
+/// A server without the Display Control channel makes `prepare_resize` return
 /// `None`; the tab then keeps showing the frame at its own size, scaled.
 fn ask_for_size(
     stage: &mut ActiveStage,
@@ -600,6 +646,7 @@ fn ask_for_size(
     width: u16,
     height: u16,
     meter: &Meter,
+    udp: Option<&UdpTunnel>,
 ) -> Result<bool, String> {
     // Width must be even and both sides within 200..=8192; the server ignores a
     // layout PDU that breaks that, so it is clamped here instead.
@@ -607,14 +654,42 @@ fn ask_for_size(
     let (Ok(width), Ok(height)) = (u16::try_from(width), u16::try_from(height)) else {
         return Ok(false);
     };
-    let Some(encoded) = stage.encode_resize(u32::from(width), u32::from(height), None, None) else {
+    let Some(batch) = stage.prepare_resize(u32::from(width), u32::from(height), None, None) else {
         return Ok(false);
     };
-    let bytes = encoded.map_err(|error| {
-        format!("{}: {error}", t("无法调整远程桌面大小", "cannot resize the remote desktop"))
-    })?;
-    framed.write_all(&bytes).map_err(write_error)?;
-    meter.sent(bytes.len());
+    let batch = match batch {
+        Ok(batch) => batch,
+        Err(error) => {
+            // An encoding failure is not worth ending a running session over:
+            // the desktop keeps the size it has and the next request retries.
+            tracing::warn!("rdp: resize request could not be encoded: {error}");
+            return Ok(false);
+        }
+    };
+    match stage.dvc_tunnel_for_channel(batch.channel_id()) {
+        // A lossy routing can never be the answer: the sideband is only ever
+        // opened for the reliable variant, so this arm sees it not at all.
+        Some(SoftSyncTunnelType::RELIABLE_UDP) if udp.is_some() => {
+            let udp = udp.expect("the guard above is this branch");
+            for message in batch.messages() {
+                let bytes = message
+                    .encode_unframed_pdu()
+                    .map_err(|error| format!("{}: {error}", t("无法调整远程桌面大小", "cannot resize the remote desktop")))?;
+                let len = bytes.len();
+                udp.send(bytes);
+                meter.sent(len);
+            }
+        }
+        _ => {
+            let bytes = stage
+                .encode_dvc_messages(batch.into_messages())
+                .map_err(|error| {
+                    format!("{}: {error}", t("无法调整远程桌面大小", "cannot resize the remote desktop"))
+                })?;
+            framed.write_all(&bytes).map_err(write_error)?;
+            meter.sent(bytes.len());
+        }
+    }
     tracing::debug!("rdp: asking for a {width}x{height} desktop");
     Ok(true)
 }
@@ -986,6 +1061,39 @@ fn copy_damage(
         blit(image, rect, &mut frame.pixels);
     }
     frame.seq = frame.seq.wrapping_add(1);
+    // A rate-limited look at what this refresh actually covered: how many
+    // damaged rectangles, their combined bounding box, and the canvas it was
+    // blitted into. A box far smaller than the image, while the picture still
+    // reads as half-painted, is damage that never reached the compositor.
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST_COVERAGE_LOG: AtomicU64 = AtomicU64::new(0);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        if now_ms.saturating_sub(LAST_COVERAGE_LOG.load(Ordering::Relaxed)) >= 3000 {
+            LAST_COVERAGE_LOG.store(now_ms, Ordering::Relaxed);
+            let (left, top, right, bottom) = damaged.iter().fold(
+                (u32::MAX, u32::MAX, 0u32, 0u32),
+                |(left, top, right, bottom), rect| {
+                    (
+                        left.min(u32::from(rect.left)),
+                        top.min(u32::from(rect.top)),
+                        right.max(u32::from(rect.right)),
+                        bottom.max(u32::from(rect.bottom)),
+                    )
+                },
+            );
+            tracing::debug!(
+                rects = damaged.len(),
+                bbox = %format!("{left}..{right} x {top}..{bottom}"),
+                image = %format!("{}x{}", image.width(), image.height()),
+                frame = %format!("{}x{}", frame.width, frame.height),
+                "rdp: damage coverage"
+            );
+        }
+    }
     (true, resized)
 }
 
@@ -1326,7 +1434,10 @@ fn handshake(config: &Config) -> Result<(ConnectionResult, Upgraded, Option<UdpT
         server_public_key,
         None,
         address,
-        rdp_udp_enabled(),
+        // The automatic fallback after a stalled tunnel reconnects with the
+        // sideband declined; the environment switch still applies to fresh
+        // attempts.
+        rdp_udp_enabled() && !config.force_no_udp,
     )
     .map_err(|error| format!("{}: {error}", t("登录远程桌面失败", "logging on to the remote desktop failed")))?;
     let result = outcome
@@ -1729,6 +1840,7 @@ mod tests {
             height: 600,
             gfx: false,
             avc444: false,
+            force_no_udp: false,
         };
         assert!(!connector_config(&base).support_dyn_vc_gfx_protocol);
         assert!(
@@ -1751,6 +1863,7 @@ mod tests {
             height: 600,
             gfx: false,
             avc444: false,
+            force_no_udp: false,
         };
         let flags = connector_config(&base).multitransport_flags;
         assert!(flags.is_some_and(|flags| {

@@ -151,6 +151,10 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # state machines for a synchronous worker thread, and `sspi` is only there for
 # NLA (CredSSP) on Windows servers.
 ironrdp-blocking = "0.12"
+# 编解码工具（encode_vec / decode / 游标）：AutoDetect 应答在隧道与 TCP
+# 两侧都要直接编解裸结构，pdu 的旧式 glob 重导出已标弃用。std 含 alloc，
+# 这两个函数在 alloc 门后。
+ironrdp-core = { version = "0.3", features = ["std"] }
 ironrdp-connector = "0.12"
 # Display Control: lets the remote desktop adopt the tab's size instead of
 # staying at whatever resolution the connection was opened with.
@@ -165,6 +169,9 @@ ironrdp-dvc = "0.10"
 ironrdp-egfx = { version = "0.5", features = ["openh264-bundled"] }
 ironrdp-graphics = "0.11"
 ironrdp-pdu = "0.11"
+# RDP 隧道子头（MS-RDPEMT）：AutoDetect 探测经 RDPEMT 子头走隧道，
+# 应答需要构造同型子头，故显式声明（rdpeudp-tokio 只把类型透传，不 re-export）。
+ironrdp-rdpemt = "0.1"
 # RDP-UDP（MS-RDPEUDP2）连接参数（MTU、窗口）：可靠 UDP 侧带的默认值。
 ironrdp-rdpeudp = "0.1"
 # RDP-UDP（MS-RDPEUDP2）：服务器发起 multitransport 时走可靠 UDP 传图形，

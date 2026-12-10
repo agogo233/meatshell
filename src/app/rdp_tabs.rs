@@ -109,7 +109,7 @@ pub(super) fn wire(window: &AppWindow, host: Arc<Mutex<RdpHost>>) {
         let host = host.clone();
         window.on_rdp_reconnect(move |tab_id: SharedString| {
             if let Some(w) = weak.upgrade() {
-                start(&w, &host, tab_id.as_str());
+                start(&w, &host, tab_id.as_str(), false);
             }
         });
     }
@@ -591,7 +591,7 @@ pub(super) fn open(win: &AppWindow, host: &Arc<Mutex<RdpHost>>, tab_id: &str, se
     // turn later: the card is already on screen, and "connecting" would be a
     // lie about a session that was never going to start. Only the connect
     // itself waits — the desktop size comes from the tab's layout.
-    if let Err(message) = live_config(session, None) {
+    if let Err(message) = live_config(session, None, false) {
         fail(win, tab_id, message);
         return;
     }
@@ -603,13 +603,17 @@ pub(super) fn open(win: &AppWindow, host: &Arc<Mutex<RdpHost>>, tab_id: &str, se
     let deferred_tab = tab_id.to_string();
     slint::Timer::single_shot(std::time::Duration::from_millis(40), move || {
         if let Some(win) = weak.upgrade() {
-            start(&win, &deferred_host, &deferred_tab);
+            start(&win, &deferred_host, &deferred_tab, false);
         }
     });
 }
 
 /// Start (or restart) the session for a tab that already exists.
-pub(super) fn start(win: &AppWindow, host: &Arc<Mutex<RdpHost>>, tab_id: &str) {
+///
+/// `force_no_udp` declines the reliable-UDP sideband on this attempt; it is set
+/// only by the automatic fallback after the sideband drops mid-session, so a
+/// later, ordinary start gets the tunnel again.
+pub(super) fn start(win: &AppWindow, host: &Arc<Mutex<RdpHost>>, tab_id: &str, force_no_udp: bool) {
     let Some(session) = lock(host).sessions.get(tab_id).cloned() else {
         return;
     };
@@ -639,7 +643,7 @@ pub(super) fn start(win: &AppWindow, host: &Arc<Mutex<RdpHost>>, tab_id: &str) {
     // size of its pane, so the desktop is right on the first frame instead of
     // being renegotiated a moment later.
     let pane = lock(host).panes.get(tab_id).copied();
-    let config = match live_config(&session, pane) {
+    let config = match live_config(&session, pane, force_no_udp) {
         Ok(config) => config,
         Err(message) => {
             fail(win, tab_id, message);
@@ -718,6 +722,21 @@ pub(super) fn start(win: &AppWindow, host: &Arc<Mutex<RdpHost>>, tab_id: &str) {
                     });
                     note_status(&host, &tab_id, |status| {
                         status.resolution = format!("{width} × {height}");
+                    });
+                }
+                rdp_live::Event::RetryTcpOnly => {
+                    // The sideband died; the worker is already gone, and
+                    // `start` drops the dead session before re-opening. The
+                    // note says "while it reconnects" on purpose: a failed
+                    // retry is reported by `fail` and takes over the card.
+                    tracing::info!("rdp: tab {tab_id} fell back to TCP after the RDP-UDP sideband dropped");
+                    start(&win, &host, &tab_id, true);
+                    update_row(&win, &tab_id, |row| {
+                        row.detail = t(
+                            "UDP 通道不可用，正在改用 TCP 重连",
+                            "UDP sideband unavailable; reconnecting over TCP",
+                        )
+                        .into();
                     });
                 }
                 rdp_live::Event::Exited => {
@@ -1044,6 +1063,7 @@ pub(super) fn end_row(row: &mut RdpTabState) -> bool {
 pub(super) fn live_config(
     session: &Session,
     pane: Option<(u16, u16)>,
+    force_no_udp: bool,
 ) -> Result<rdp_live::Config, String> {
     let host = session.host.trim();
     if host.is_empty() {
@@ -1073,6 +1093,7 @@ pub(super) fn live_config(
             .max(crate::rdp::MIN_DESKTOP_SIDE),
         gfx: session.rdp_gfx,
         avc444: session.rdp_avc444,
+        force_no_udp,
     })
 }
 

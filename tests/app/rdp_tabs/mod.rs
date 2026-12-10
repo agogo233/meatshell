@@ -88,12 +88,12 @@ fn live_config_carries_the_gfx_choice() {
     let mut target = session("10.0.0.5");
     target.rdp_gfx = true;
     target.rdp_avc444 = true;
-    let live = rdp_tabs::live_config(&target, None).unwrap();
+    let live = rdp_tabs::live_config(&target, None, false).unwrap();
     assert!(live.gfx);
     assert!(live.avc444);
     target.rdp_gfx = false;
     target.rdp_avc444 = false;
-    let live = rdp_tabs::live_config(&target, None).unwrap();
+    let live = rdp_tabs::live_config(&target, None, false).unwrap();
     assert!(!live.gfx);
     assert!(!live.avc444);
 }
@@ -137,7 +137,7 @@ fn forgetting_a_tab_removes_its_card_and_its_session() {
 
     assert!(cards(&ui).is_empty(), "the card must not outlive its tab");
     // Reconnecting a forgotten tab is a no-op rather than a panic or a new row.
-    rdp_tabs::start(&ui, &host, "rdp-2");
+    rdp_tabs::start(&ui, &host, "rdp-2", false);
     assert!(cards(&ui).is_empty());
 }
 
