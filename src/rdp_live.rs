@@ -346,6 +346,9 @@ fn session_loop(
     // Log the Soft-Sync tunnel switch once per connection, so a tunnel failure has a time
     // anchor: when the switch was observed and how long before the first failed payload.
     let mut udp_switch_logged = false;
+    // Same, for the first time the tunnel drain actually painted pixels: proves the
+    // graphics channel's data reached the compositor.
+    let mut first_tunnel_paint_logged = false;
 
     loop {
         // Input first: a keystroke typed now should not wait for the next frame.
@@ -436,8 +439,14 @@ fn session_loop(
                     if let Some((width, height)) = resized {
                         on_event(Event::Resized { width, height });
                     }
-                    if painted && pending.is_none() {
-                        pending = Some(std::time::Instant::now());
+                    if painted {
+                        if !first_tunnel_paint_logged {
+                            first_tunnel_paint_logged = true;
+                            tracing::debug!("rdp: RDP-UDP first tunnel-composited frame painted");
+                        }
+                        if pending.is_none() {
+                            pending = Some(std::time::Instant::now());
+                        }
                     }
                 }
                 if terminated {
@@ -835,16 +844,34 @@ fn process_udp_payloads(
 ) -> Result<(bool, bool), String> {
     let mut terminated = false;
     let mut processed = false;
+    let mut count = 0usize;
+    let mut drain_bytes = 0usize;
+    // The first drained PDU of this drain: (cmd, channelId, len). cmd is the
+    // high nibble of byte0; for the Data/Create/Close family channelId is
+    // byte1 (the small-id width), so it names the channel the payload carries.
+    // For other PDU families (Capability/SoftSync) byte1 is a zero pad, so
+    // `channelId` is only meaningful for the Data/Create/Close family.
+    let mut first: Option<(u8, u8, usize)> = None;
     while let Some(payload) = udp.try_recv() {
         processed = true;
+        count += 1;
+        drain_bytes += payload.len();
+        if first.is_none() {
+            if let Some(&b0) = payload.first() {
+                let cmd = (b0 >> 4) & 0x0f;
+                let channel = payload.get(1).copied().unwrap_or(0);
+                first = Some((cmd, channel, payload.len()));
+            }
+        }
         meter.took(payload.len());
         let (batch, outputs) =
             match stage.process_dvc_tunnel(image, SoftSyncTunnelType::RELIABLE_UDP, &payload) {
                 Ok(value) => value,
                 Err(error) => {
                     // 诊断：`{error}` 只有 Display 首层（`[payload error] PDU error`），子因藏在 source 链里
-                    // （通道未选中 / PDU 解码失败 / 管线语义，各自文案不同）。首 32 字节 hex 给出 PDU 类型
-                    // （byte0）与 Data/Create 的 channelId（byte12-15），用来对照本连接打开的通道。
+                    // （通道未选中 / PDU 解码失败 / 管线语义，各自文案不同）。DRDYNVC 用紧凑 1 字节头：
+                    // byte0 高 4 位是 PDU 类型（cmd），Data/Create/Close 的 channelId 紧跟在 byte0 后
+                    // （小 id 为 1 字节，即 byte1），首 32 字节 hex 可据此读出类型与通道号。
                     let mut chain = vec![error.to_string()];
                     let mut source = std::error::Error::source(&error);
                     while let Some(cause) = source {
@@ -883,6 +910,31 @@ fn process_udp_payloads(
             if matches!(output, ActiveStageOutput::Terminate(_)) {
                 terminated = true;
             }
+        }
+    }
+    // A rate-limited look at the tunnel's flow: is the graphics channel's data
+    // actually arriving on it, and is a drain producing pixels worth painting?
+    // `first` names the channel (e.g. the graphics one) when it is flowing.
+    if count > 0 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST_FLOW_LOG: AtomicU64 = AtomicU64::new(0);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        if now_ms.saturating_sub(LAST_FLOW_LOG.load(Ordering::Relaxed)) >= 3000 {
+            LAST_FLOW_LOG.store(now_ms, Ordering::Relaxed);
+            let (cmd, channel, len) = first.unwrap_or_default();
+            tracing::debug!(
+                count,
+                bytes = drain_bytes,
+                first_cmd = cmd,
+                // Meaningful only when first_cmd is the Data/Create/Close family
+                // (0x1-0x4, 0x6, 0x7); otherwise byte1 is a zero pad.
+                first_channel = channel,
+                first_len = len,
+                "rdp: RDP-UDP tunnel drain (per call)"
+            );
         }
     }
     Ok((terminated, processed))
