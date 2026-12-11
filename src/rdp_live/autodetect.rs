@@ -91,7 +91,26 @@ fn note_probe(response: Option<&AutoDetectResponse>, request: &AutoDetectRequest
             telemetry.last_unanswered = Some(format!("{request:?}"));
         }
     }
+    flush_locked(now, &mut telemetry);
+}
+
+/// Flushes the summary once the window is up and anything is pending.
+///
+/// The window check lives here so both callers behave the same: `note_probe`
+/// only runs when a probe arrives, while a stalled server stops probing and
+/// the session loop calls [`flush_probe_summary_if_due`] on idle — without the
+/// gate here, that loop call would flush every pending probe into its own line.
+/// A window with nothing pending stays open, so a probe arriving after a long
+/// silence flushes right away.
+fn flush_locked(now: u128, telemetry: &mut ProbeTelemetry) {
     if now.saturating_sub(telemetry.window_started_ms) < PROBE_LOG_WINDOW_MS {
+        return;
+    }
+    let pending = telemetry.answered > 0
+        || telemetry.unanswered > 0
+        || telemetry.stray_stops > 0
+        || telemetry.last_unanswered.is_some();
+    if !pending {
         return;
     }
     telemetry.window_started_ms = now;
@@ -108,6 +127,15 @@ fn note_probe(response: Option<&AutoDetectResponse>, request: &AutoDetectRequest
         last_unanswered = last_unanswered.as_deref().unwrap_or(""),
         "rdp-udp: auto-detect probe summary"
     );
+}
+
+/// Flushes the aggregated probe telemetry from the session loop when the window
+/// is up, even though no new probe arrived to trigger it.
+pub(crate) fn flush_probe_summary_if_due() {
+    let now = epoch_ms();
+    if let Ok(mut telemetry) = PROBE_TELEMETRY.lock() {
+        flush_locked(now, &mut telemetry);
+    }
 }
 
 /// Counts a stop that arrived without a matching open window.

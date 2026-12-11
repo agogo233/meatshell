@@ -20,7 +20,7 @@
 //! stuck at a pessimistic default.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
@@ -30,6 +30,14 @@ use ironrdp_rdpeudp::ConnectionConfig;
 use ironrdp_rdpeudp_tokio::{MultitransportBootstrap, TunnelMessage, UdpTlsConfig};
 
 use super::autodetect::{sub_header_reply, AutoDetectResponder};
+
+/// The wall-clock time in whole milliseconds, for heartbeat bookkeeping.
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or(0)
+}
 
 /// How long the whole sideband bootstrap (RDPEUDP2 + TLS + RDPEMT) may take
 /// before giving up and staying on TCP. The default per-phase timeouts inside
@@ -58,6 +66,15 @@ pub(crate) struct UdpTunnel {
     /// Set by the pull task the moment it exits, so a death of the tunnel is
     /// visible to the session without peeking the receive queue.
     down: Arc<AtomicBool>,
+    /// Cumulative DVC payloads and bytes the tunnel delivered, for the
+    /// session-side heartbeat: frozen-server vs wedged-transport shows up here.
+    rx_payloads: Arc<AtomicU64>,
+    rx_bytes: Arc<AtomicU64>,
+    /// Unix-ms timestamp of the last delivered payload, same purpose.
+    last_rx_ms: Arc<AtomicU64>,
+    /// Replies the session attempted to push back through the tunnel: queued
+    /// into the bridge, which drops on backlog or death with its own warning.
+    tx_replies: AtomicU64,
 }
 
 impl UdpTunnel {
@@ -134,6 +151,11 @@ impl UdpTunnel {
         // is over, and the session needs to know that without a blocking read.
         let down = Arc::new(AtomicBool::new(false));
         let down_task = down.clone();
+        let rx_payloads = Arc::new(AtomicU64::new(0));
+        let rx_bytes = Arc::new(AtomicU64::new(0));
+        let last_rx_ms = Arc::new(AtomicU64::new(0));
+        let (rx_payloads_task, rx_bytes_task, last_rx_ms_task) =
+            (rx_payloads.clone(), rx_bytes.clone(), last_rx_ms.clone());
         runtime.spawn(async move {
             // A bandwidth window counts only what this tunnel delivered, so it
             // lives here, next to the receipts.
@@ -175,11 +197,15 @@ impl UdpTunnel {
                         if message.data.is_empty() {
                             continue;
                         }
+                        let len = message.data.len();
                         if recv_tx.send(message.data).is_err() {
                             // The session took its receiver with it: the tunnel is
                             // done, and the session already knows it is too.
                             break true;
                         }
+                        rx_payloads_task.fetch_add(1, Ordering::Relaxed);
+                        rx_bytes_task.fetch_add(len as u64, Ordering::Relaxed);
+                        last_rx_ms_task.store(unix_ms(), Ordering::Relaxed);
                     }
                     // The tunnel is over.
                     None => break false,
@@ -203,6 +229,10 @@ impl UdpTunnel {
             recv: recv_rx,
             send: send_tx,
             down,
+            rx_payloads,
+            rx_bytes,
+            last_rx_ms,
+            tx_replies: AtomicU64::new(0),
         })
     }
 
@@ -218,11 +248,25 @@ impl UdpTunnel {
         self.down.load(Ordering::SeqCst)
     }
 
+    /// Cumulative tunnel counters for the session-side heartbeat: payloads and
+    /// bytes delivered, replies pushed back, whether the pull task is gone, and
+    /// the Unix-ms timestamp of the last delivered payload.
+    pub(crate) fn stats(&self) -> (u64, u64, u64, u64, bool) {
+        (
+            self.rx_payloads.load(Ordering::Relaxed),
+            self.rx_bytes.load(Ordering::Relaxed),
+            self.tx_replies.load(Ordering::Relaxed),
+            self.last_rx_ms.load(Ordering::Relaxed),
+            self.down.load(Ordering::SeqCst),
+        )
+    }
+
     /// Push a DVC reply back through the tunnel.
     ///
     /// The bridge channel is bounded; if it is full the reply is dropped and
     /// logged rather than stalling the session thread.
     pub(crate) fn send(&self, payload: Vec<u8>) {
+        self.tx_replies.fetch_add(1, Ordering::Relaxed);
         if let Err(error) = self.send.try_send(TunnelMessage::from(payload)) {
             match error {
                 tokio::sync::mpsc::error::TrySendError::Full(_) => {

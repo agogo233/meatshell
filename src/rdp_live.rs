@@ -47,7 +47,7 @@ use crate::i18n::t;
 
 mod autodetect;
 mod udp;
-use self::autodetect::AutoDetectResponder;
+use self::autodetect::{flush_probe_summary_if_due, AutoDetectResponder};
 use self::udp::UdpTunnel;
 
 /// How long a socket read may block before the worker looks for input again.
@@ -313,6 +313,56 @@ fn report_end(end: Result<End, String>, host: &str, on_event: &dyn Fn(Event)) {
     }
 }
 
+/// Wall-clock milliseconds, for the sideband heartbeat.
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// How often the sideband heartbeat prints its counters while the graphics
+/// ride the tunnel.
+const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A rate-limited view of the sideband while the graphics ride it: how much
+/// came in, how much was pushed back, and how long either transport has been
+/// silent. A server that walked away from the tunnel shows up as `rx_idle_s`
+/// and `tcp_idle_s` growing while nothing moves; distinguishes "the far side
+/// stopped sending" from "this side stopped delivering" at a glance. The rate
+/// limit is per session, so two tabs never starve each other's heartbeat.
+fn tunnel_heartbeat(
+    udp: &UdpTunnel,
+    switch_at: std::time::Instant,
+    last_tcp_recv: Option<std::time::Instant>,
+    last_heartbeat: &mut Option<std::time::Instant>,
+) {
+    if last_heartbeat.is_some_and(|at| at.elapsed() < HEARTBEAT_INTERVAL) {
+        return;
+    }
+    *last_heartbeat = Some(std::time::Instant::now());
+    let now_ms = epoch_ms();
+    let (rx_payloads, rx_bytes, tx_replies, last_rx_ms, down) = udp.stats();
+    let since_switch_s = switch_at.elapsed().as_secs();
+    let rx_idle_s = if last_rx_ms == 0 {
+        since_switch_s
+    } else {
+        now_ms.saturating_sub(last_rx_ms) / 1000
+    };
+    let tcp_idle_s = last_tcp_recv
+        .map(|at| at.elapsed().as_secs())
+        .unwrap_or(since_switch_s);
+    tracing::debug!(
+        rx_payloads,
+        rx_bytes,
+        tx_replies,
+        rx_idle_s,
+        tcp_idle_s,
+        down,
+        "rdp: RDP-UDP heartbeat"
+    );
+}
+
 fn session_loop(
     frame: &Mutex<Frame>,
     on_event: &dyn Fn(Event),
@@ -359,6 +409,10 @@ fn session_loop(
     // Log the Soft-Sync tunnel switch once per connection, so a tunnel failure has a time
     // anchor: when the switch was observed and how long before the first failed payload.
     let mut udp_switch_logged = false;
+    let mut udp_switch_at: Option<std::time::Instant> = None;
+    // When TCP last delivered a PDU, for the sideband heartbeat's silence math.
+    let mut last_tcp_recv: Option<std::time::Instant> = None;
+    let mut last_heartbeat: Option<std::time::Instant> = None;
     // Same, for the first time the tunnel drain actually painted pixels: proves the
     // graphics channel's data reached the compositor.
     let mut first_tunnel_paint_logged = false;
@@ -445,10 +499,14 @@ fn session_loop(
             if stage.reliable_udp_dvc_tunnel_in_use() {
                 if !udp_switch_logged {
                     udp_switch_logged = true;
+                    udp_switch_at = Some(std::time::Instant::now());
                     tracing::info!(
                         "rdp: RDP-UDP soft-sync in effect; DVC payloads drain on the tunnel"
                     );
                 }
+                // A stalled server stops probing too, so the summary's pending
+                // counts need a flush that does not wait for the next probe.
+                flush_probe_summary_if_due();
                 let (terminated, painted, resized) =
                     process_udp_payloads(udp, &mut stage, &mut image, frame, meter)?;
                 if let Some((width, height)) = resized {
@@ -462,6 +520,9 @@ fn session_loop(
                     if pending.is_none() {
                         pending = Some(std::time::Instant::now());
                     }
+                }
+                if let Some(switch_at) = udp_switch_at {
+                    tunnel_heartbeat(udp, switch_at, last_tcp_recv, &mut last_heartbeat);
                 }
                 // The switch was observed and the sideband then died: the
                 // graphics are stuck on a tunnel that no longer exists, and
@@ -494,6 +555,7 @@ fn session_loop(
             Err(error) => return Err(format!("{}: {error}", t("连接已中断", "the connection was lost"))),
         };
         meter.took(payload.len());
+        last_tcp_recv = Some(std::time::Instant::now());
         // A bandwidth window counts only the data received on the transport it
         // runs on, so the tunnel's receipts stay inside the sideband.
         tcp_autodetect.record_bytes(payload.len());
@@ -991,6 +1053,20 @@ fn process_udp_payloads(
                 .encode_unframed_pdu()
                 .map_err(|error| format!("{}: {error}", t("无法发送输入", "cannot send input")))?;
             let len = bytes.len();
+            // The first replies name the channel they rode, so a missing frame
+            // acknowledgement is visible in the log instead of guessed at.
+            // "queued" is exact: the sideband may still drop it, with its own
+            // warning line when it does.
+            static REPLY_LOGGED: AtomicU64 = AtomicU64::new(0);
+            if REPLY_LOGGED.load(Ordering::Relaxed) < 8 {
+                let n = REPLY_LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::debug!(
+                    reply = n,
+                    channel = batch.channel_id(),
+                    len,
+                    "rdp-udp: tunnel reply queued"
+                );
+            }
             udp.send(bytes);
             meter.sent(len);
         }
