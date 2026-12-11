@@ -1523,12 +1523,6 @@ fn handshake(config: &Config) -> Result<(ConnectionResult, Upgraded, Option<UdpT
     tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))
         .map_err(|error| format!("{}: {error}", t("无法设置读超时", "cannot set the read timeout")))?;
     let _ = tcp.set_nodelay(true);
-    // A second handle on the same socket: the handshake needs a generous read
-    // timeout, the session loop wants a short one, and the stream itself is
-    // owned by the TLS wrapper by then.
-    let ctl = tcp
-        .try_clone()
-        .map_err(|error| format!("{}: {error}", t("无法复制套接字", "cannot clone the socket")))?;
     let client_addr = tcp
         .local_addr()
         .map_err(|error| format!("{}: {error}", t("无法读取本地地址", "cannot read the local address")))?;
@@ -1592,8 +1586,20 @@ fn handshake(config: &Config) -> Result<(ConnectionResult, Upgraded, Option<UdpT
         .into_connected()
         .map_err(|error| format!("{}: {error}", t("服务器要求重定向", "the server asked for a redirection")))?;
 
-    // From here on the worker polls: short reads, then look for input.
-    let _ = ctl.set_read_timeout(Some(READ_TIMEOUT));
+    // From here on the worker polls: short reads, then look for input. The
+    // timeout must be set on the very socket the loop reads from: setting it
+    // through a second handle left the 20s handshake value in force on
+    // Windows, so after Soft-Sync (TCP goes quiet) the loop woke only once a
+    // time the timeout expired — pixels, input and frame acknowledgements
+    // all ran in 20s batches.
+    {
+        let (tls_stream, _) = framed.get_inner_mut();
+        tls_stream
+            .get_ref()
+            .set_read_timeout(Some(READ_TIMEOUT))
+            .map_err(|error| format!("{}: {error}", t("无法设置读超时", "cannot set the read timeout")))?;
+    }
+    tracing::debug!("rdp: session read timeout is now {READ_TIMEOUT:?}");
 
     Ok((result, framed, udp))
 }
