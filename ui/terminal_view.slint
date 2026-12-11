@@ -915,6 +915,13 @@ export component TerminalView inherits Rectangle {
     callback sftp-delete-selected();                // delete checked entries (#100)
     callback sftp-copy-to-target(string, string);
     callback sftp-copy-selected-to-target(string);
+    // Remote → remote inside one session (#611). app.slint's TerminalView
+    // instance forwards these to the window; this fork docks the SFTP panel
+    // outside the terminal view, but the per-tab terminal still carries them.
+    callback sftp-move-into(string, string);
+    callback sftp-move-selected-into(string);
+    callback sftp-copy-remote(string);
+    callback sftp-copy-remote-selected();
     callback sftp-view(string);
     callback sftp-edit(string);
     callback sftp-open-external(string);
