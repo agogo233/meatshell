@@ -317,6 +317,7 @@ fn report_end(end: Result<End, String>, host: &str, on_event: &dyn Fn(Event)) {
 fn epoch_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
+        .ok()
         .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
         .unwrap_or(0)
 }
