@@ -358,6 +358,12 @@ pub(super) fn reflow_settled(
     } else {
         live.transplant_reflow(replayed);
     }
+    // The guard's Drop runs at scope end, which is *after* the call below:
+    // rebuild_tab_display re-locks the same non-reentrant mutex, so the
+    // transplant lock must be released explicitly or the event loop deadlocks
+    // as soon as the first off-thread reflow lands (e.g. the resize any new
+    // SSH tab triggers on connect).
+    drop(live);
     if let Some(win) = weak_win.upgrade() {
         rebuild_tab_display(&win, bufs, tab_id);
     }
