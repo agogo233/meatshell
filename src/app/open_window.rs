@@ -1800,6 +1800,14 @@ pub(crate) fn open_window(
     // default matches the legacy dock-central-w/h defaults so the very first
     // pre-show pass already yields sane geometry.
     let da_size: Rc<std::cell::Cell<(f32, f32)>> = Rc::new(std::cell::Cell::new((1200.0, 800.0)));
+    // Live border-drag detection: while the OS drags the window frame a burst
+    // of Resized events arrives and the Slint callbacks above re-flatten the
+    // panes and dock on every one of them (and the software renderer repaints
+    // the whole window each time). The tracker below freezes that relayout
+    // for the drag and runs it once, settled (#live-resize).
+    let ev_live_resize: Rc<std::cell::RefCell<crate::app::live_resize::LiveResizeTracker>> =
+        Rc::new(std::cell::RefCell::new(crate::app::live_resize::LiveResizeTracker::default()));
+    let ev_live_frozen: Rc<std::cell::Cell<bool>> = Rc::new(std::cell::Cell::new(false));
     // Docked-panel stack models (#dock-stack): absolute rects for every
     // expanded panel + the dividers between stacked ones. Kept IN PLACE so the
     // panel components reuse their instances (draft/scroll state survives).
@@ -1838,6 +1846,7 @@ pub(crate) fn open_window(
         let pm4 = dock_panels_model.clone();
         let dm4 = dock_dividers_model.clone();
         let da4 = da_size.clone();
+        let frozen4 = ev_live_frozen.clone();
         window.on_dock_area_resized(move |w: f32, h: f32| {
             let next = (w.max(1.0), h.max(1.0));
             let prev = da4.get();
@@ -1860,6 +1869,11 @@ pub(crate) fn open_window(
                 return;
             }
             da4.set(next);
+            // Live border drag: the size cache above stays fresh; the dock
+            // relayout is owed once, settled, by the winit resize tracker.
+            if frozen4.get() {
+                return;
+            }
             if let Some(win) = weak4.upgrade() {
                 refresh_dock(&win, &ds4, &pm4, &dm4, next);
             }
@@ -2041,16 +2055,18 @@ pub(crate) fn open_window(
         let tabs_model = tabs_model.clone();
         let panes_model = panes_model.clone();
         let splitters_model = splitters_model.clone();
-        let cr_dock = dock_stacks.clone();
-        let cr_pm = dock_panels_model.clone();
-        let cr_dm = dock_dividers_model.clone();
-        let cr_da = da_size.clone();
+        let frozen = ev_live_frozen.clone();
         window.on_content_resized(move |w: f32, h: f32| {
             let next = (w.max(1.0), h.max(1.0));
             if content_size.get() == next {
                 return;
             }
             content_size.set(next);
+            // Live border drag: the size cache above stays fresh; the pane
+            // relayout is owed once, settled, by the winit resize tracker.
+            if frozen.get() {
+                return;
+            }
             if let Some(win) = weak.upgrade() {
                 let lay = layout.borrow().clone();
                 refresh_panes(
@@ -2061,7 +2077,11 @@ pub(crate) fn open_window(
                     &panes_model,
                     &splitters_model,
                 );
-                refresh_dock(&win, &cr_dock, &cr_pm, &cr_dm, cr_da.get());
+                // Dock geometry follows the dock area, not the pane area: a
+                // window resize fires `dock-area-resized` alongside this
+                // callback (and recomputes with the fresh area), while every
+                // panel change (dock/undock, divider drag, SFTP width/height,
+                // zen) reaches `refresh_dock` through its own callback.
             }
         });
     }
@@ -3206,6 +3226,20 @@ pub(crate) fn open_window(
         let ev_pending_drop = Rc::new(RefCell::new(PendingDrop::default()));
         let ev_window_size_tracking_ready = window_size_tracking_ready.clone();
         let ev_pending_window_size_restore = pending_window_size_restore.clone();
+        // Live-resize tracker state: the winit arm below feeds it, the settle
+        // timer runs one owed refresh with the latest cached sizes (#live-resize).
+        let ev_live_weak = window.as_weak();
+        let ev_live_layout = layout.clone();
+        let ev_live_content = content_size.clone();
+        let ev_live_tabs = tabs_model.clone();
+        let ev_live_panes = panes_model.clone();
+        let ev_live_splitters = splitters_model.clone();
+        let ev_live_panels = dock_panels_model.clone();
+        let ev_live_dividers = dock_dividers_model.clone();
+        let ev_live_da = da_size.clone();
+        let ev_live_resize = ev_live_resize.clone();
+        let ev_live_frozen = ev_live_frozen.clone();
+        let ev_live_settle = slint::Timer::default();
         // A file drag is in flight (Windows): the hover highlight re-hits the
         // cursor on a timer because the OS swallows mouse motion mid-drag.
         let ev_file_hover = Rc::new(std::cell::Cell::new(false));
@@ -3513,6 +3547,67 @@ pub(crate) fn open_window(
                         refresh_revealed_main_window(weak.clone());
                     }
                     WEvent::Resized(size) => {
+                        // Live border-drag tracking (#live-resize): a burst of
+                        // Resized events marks an OS frame drag. The pane/dock
+                        // relayouts freeze for the drag (their Slint callbacks
+                        // keep the size caches fresh) and this timer re-arms a
+                        // single settled refresh; discrete events (maximize,
+                        // snap, startup restore) pass through unfrozen.
+                        {
+                            let decision = ev_live_resize
+                                .borrow_mut()
+                                .on_resized(std::time::Instant::now());
+                            if matches!(
+                                decision,
+                                crate::app::live_resize::FreezeDecision::Freeze
+                            ) {
+                                ev_live_frozen.set(true);
+                            }
+                            let s_weak = ev_live_weak.clone();
+                            let s_layout = ev_live_layout.clone();
+                            let s_content = ev_live_content.clone();
+                            let s_tabs = ev_live_tabs.clone();
+                            let s_panes = ev_live_panes.clone();
+                            let s_splitters = ev_live_splitters.clone();
+                            let s_panels = ev_live_panels.clone();
+                            let s_dividers = ev_live_dividers.clone();
+                            let s_da = ev_live_da.clone();
+                            let s_ds = ev_ds.clone();
+                            let s_resize = ev_live_resize.clone();
+                            let s_frozen = ev_live_frozen.clone();
+                            ev_live_settle.start(
+                                slint::TimerMode::SingleShot,
+                                std::time::Duration::from_millis(
+                                    crate::app::live_resize::SETTLE_MS,
+                                ),
+                                move || {
+                                    let owed = s_resize.borrow_mut().on_settled();
+                                    s_frozen.set(false);
+                                    if !owed {
+                                        return;
+                                    }
+                                    let Some(win) = s_weak.upgrade() else {
+                                        return;
+                                    };
+                                    let lay = s_layout.borrow().clone();
+                                    refresh_panes(
+                                        &win,
+                                        &lay,
+                                        s_content.get(),
+                                        &s_tabs,
+                                        &s_panes,
+                                        &s_splitters,
+                                    );
+                                    refresh_dock(
+                                        &win,
+                                        &s_ds,
+                                        &s_panels,
+                                        &s_dividers,
+                                        s_da.get(),
+                                    );
+                                },
+                            );
+                        }
                         // A 0-sized resize is how Windows reports a minimize; track it
                         // so we pause the sampler while minimized (#127).
                         minimized = size.width == 0 || size.height == 0;

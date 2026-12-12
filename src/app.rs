@@ -30,6 +30,7 @@ mod jump_list;
 mod clipboard_paste;
 mod key_input;
 pub mod launch;
+mod live_resize;
 mod local_shells;
 mod open_window;
 mod panes;
