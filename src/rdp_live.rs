@@ -58,9 +58,11 @@ const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(8);
 /// usual connect budget instead of the polling timeout above.
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// How long to wait for the Display Control channel before deciding the server
-/// cannot resize: it opens right after the logon, so anything later is a server
-/// that will never offer it.
+/// How long to wait for a desktop resize to go out before deciding the
+/// server cannot honour it: the Display Control channel opens right after the
+/// logon, so anything later is a server that will never offer it. The bound
+/// also caps the wait for a backlogged sideband or a renegotiation, which
+/// close on their own timescales.
 const RESIZE_GIVE_UP: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The smallest gap between two pushes. It is not a frame-rate limit: a tail is
@@ -454,8 +456,7 @@ fn session_loop(
         // Everything queued is sent as one batch, so a drag does not turn into
         // one TLS record per pixel.
         let mut batch = Vec::new();
-
-    loop {
+        loop {
             match requests.try_recv() {
                 Ok(input) => merge(&mut batch, input),
                 Err(TryRecvError::Empty) => break,
@@ -742,11 +743,12 @@ fn session_loop(
 /// the way it was offered is a reason to keep the size, not to end the
 /// session.
 ///
-/// `Ok(true)` means the request left this end. `Ok(false)` means it could not
-/// be sent — no usable channel, an encoding failure, a backlogged sideband —
-/// and the caller keeps the size to try again on a later pass; the wait is
-/// bounded by `RESIZE_GIVE_UP`, after which the tab keeps showing the frame
-/// at its own size, scaled.
+/// `Ok(true)` means the request left this end. `Ok(false)` means it could
+/// not be sent — no usable channel, an encode failure of the PDU itself, or a
+/// backlogged sideband — and the caller keeps the size to try again on a
+/// later pass; the wait is bounded by `RESIZE_GIVE_UP`, after which the tab
+/// keeps showing the frame at its own size, scaled. (A transport write error
+/// still ends the session through the usual `?`.)
 fn ask_for_size(
     stage: &mut ActiveStage,
     framed: &mut Upgraded,
