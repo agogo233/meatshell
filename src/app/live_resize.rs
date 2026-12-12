@@ -23,6 +23,7 @@ const FREEZE_THRESHOLD: u32 = 3;
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FreezeDecision {
     /// Process this event normally; the drag is not (yet) in progress.
+    #[default]
     Pass,
     /// A live drag is in progress; skip the heavy relayouts until settled.
     Freeze,

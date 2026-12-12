@@ -298,7 +298,7 @@ pub(super) fn apply_terminal_resize(
             // event loop on long sessions, so it runs off-thread; the grid
             // shows the `set_dims` placeholder until `reflow_settled` lands.
             let gen = buf.bump_reflow_gen();
-            let snap = buf.reflow_snapshot();
+            let mut snap = buf.reflow_snapshot();
             buf.parser.screen_mut().set_dims(new_rows, new_cols);
             // The pre/post-resize screens differ; drop the scroll-detection
             // snapshot so the next output isn't mis-read as a scroll.

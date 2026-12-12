@@ -1607,15 +1607,16 @@ fn handshake(config: &Config) -> Result<(ConnectionResult, Upgraded, Option<UdpT
         // attempts.
         rdp_udp_enabled() && !config.force_no_udp,
     )
-    .map_err(|error| logon_failure(&error, config))?
-    .into_connected()
-    .map_err(|error| {
-        format!(
-            "{}: {}",
-            t("服务器要求重定向", "the server asked for a redirection"),
-            error.report()
-        )
-    })?;
+    .map_err(|error| logon_failure(&error, config))?;
+    let result = outcome
+        .into_connected()
+        .map_err(|error| {
+            format!(
+                "{}: {}",
+                t("服务器要求重定向", "the server asked for a redirection"),
+                error.report()
+            )
+        })?;
 
     // From here on the worker polls: short reads, then look for input. The
     // timeout must be set on the very socket the loop reads from: setting it

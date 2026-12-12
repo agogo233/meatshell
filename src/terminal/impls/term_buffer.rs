@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use crate::terminal::ScreenDims as _;
 use crate::terminal::{
     build_row, cell_prefix, char_after_cell_end, char_at_cell_start, detect_scroll,
@@ -1563,7 +1565,7 @@ mod reflow_job_tests {
         let mut live = fresh(24, 80);
         live.ingest_display_bytes(&wrapping_stream());
         assert!(!live.raw.is_empty());
-        let snap = live.reflow_snapshot();
+        let mut snap = live.reflow_snapshot();
         assert_eq!(snap.raw, live.raw);
         assert!(snap.history.is_empty());
         assert_eq!(snap.parser.screen().dims(), (24, 80));
@@ -1584,7 +1586,7 @@ mod reflow_job_tests {
 
         // The off-thread path: snapshot, replay on a worker thread, transplant
         // while the retained stream is still byte-identical.
-        let snap = live.reflow_snapshot();
+        let mut snap = live.reflow_snapshot();
         let job = std::thread::spawn(move || {
             snap.reflow(40, 60);
             snap
