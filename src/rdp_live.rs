@@ -541,8 +541,21 @@ fn session_loop(
                 // A stalled server stops probing too, so the summary's pending
                 // counts need a flush that does not wait for the next probe.
                 flush_probe_summary_if_due();
+                // A payload that cannot be processed means the DVC state
+                // desynced under us, and only a fresh connection repairs it —
+                // the same remedy a dropped sideband gets below, so a broken
+                // tunnel never takes a running desktop with it. The retry
+                // connects TCP-only, where a decode failure still fails the
+                // session as before instead of looping.
                 let (terminated, painted, resized) =
-                    process_udp_payloads(udp, &mut stage, &mut image, frame, meter)?;
+                    match process_udp_payloads(udp, &mut stage, &mut image, frame, meter) {
+                        Ok(value) => value,
+                        Err(message) => {
+                            tracing::warn!(%message, "rdp: RDP-UDP tunnel failed; falling back to TCP");
+                            on_event(Event::RetryTcpOnly);
+                            return Ok(End::TabGone);
+                        }
+                    };
                 if let Some((width, height)) = resized {
                     on_event(Event::Resized { width, height });
                 }
