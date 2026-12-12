@@ -262,11 +262,13 @@ impl UdpTunnel {
         )
     }
 
-    /// Push a DVC reply back through the tunnel.
+    /// Push a DVC reply back through the tunnel; `true` when the sideband
+    /// took it.
     ///
     /// The bridge channel is bounded; if it is full the reply is dropped and
-    /// logged rather than stalling the session thread.
-    pub(crate) fn send(&self, payload: Vec<u8>) {
+    /// logged rather than stalling the session thread, and the caller keeps
+    /// whatever it was trying to say so it can be tried again.
+    pub(crate) fn send(&self, payload: Vec<u8>) -> bool {
         self.tx_replies.fetch_add(1, Ordering::Relaxed);
         if let Err(error) = self.send.try_send(TunnelMessage::from(payload)) {
             match error {
@@ -274,11 +276,15 @@ impl UdpTunnel {
                     tracing::warn!("rdp-udp: reply dropped, sideband is backlogged");
                 }
                 tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                    // The write pump is gone: the sideband is down, and the
-                    // session should notice through `is_disconnected` as well.
+                    // The write pump exited with the receiver dropped: the
+                    // sideband is over, so say so now instead of waiting for
+                    // the pull task to notice it separately.
+                    self.down.store(true, Ordering::SeqCst);
                     tracing::warn!("rdp-udp: reply dropped, the sideband is down");
                 }
             }
+            return false;
         }
+        true
     }
 }

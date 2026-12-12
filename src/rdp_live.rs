@@ -469,9 +469,12 @@ fn session_loop(
         }
 
         // While the connection sequence is being renegotiated the share id the
-        // input is encoded with is no longer valid, so the batch waits it out.
+        // input is encoded with is no longer valid, so the batch waits it out
+        // — except a resize request, which is not encoded as input at all: it
+        // is filed as `wanted` below and goes out when the channel is open
+        // again, instead of being dropped with the input.
         if reactivation.is_some() {
-            batch.clear();
+            batch.retain(|input| matches!(input, Input::Resize { .. }));
         }
 
         let mut events = Vec::new();
@@ -503,13 +506,18 @@ fn session_loop(
         // the new size actually took effect.
         if let Some((width, height)) = wanted {
             // The channel opens a moment after the logon, so a size asked for
-            // too early waits for it instead of being dropped.
-            if stage.display_control_ready() == Some(true) {
-                ask_for_size(&mut stage, &mut framed, width, height, meter, udp.as_ref())?;
+            // too early waits for it instead of being dropped. The channel is
+            // also rebuilt during a reactivation, so a request waits for that.
+            if reactivation.is_none()
+                && stage.display_control_ready() == Some(true)
+                && ask_for_size(&mut stage, &mut framed, width, height, meter, udp.as_ref())?
+            {
+                // Sent: it is spent.
                 wanted = None;
-            } else if wanted_at.elapsed() >= RESIZE_GIVE_UP {
-                // No Display Control on this server: the desktop keeps the size
-                // it was opened at, and the tab scales it to fit.
+            } else if wanted.is_some() && wanted_at.elapsed() >= RESIZE_GIVE_UP {
+                // No Display Control on this server, or the sideband never
+                // took the request: the desktop keeps the size it was opened
+                // at, and the tab scales it to fit.
                 tracing::info!("rdp: no display control here; the desktop keeps its own size");
                 wanted = None;
             }
@@ -748,10 +756,14 @@ fn session_loop(
 /// The Display Control channel may already be riding the RDP-UDP tunnel after
 /// a Soft-Sync switch, so the request is routed to the transport the channel
 /// was moved to instead of always over TCP; a channel that cannot be reached
-/// the way it was offered is a reason to keep the size, not to end the session.
+/// the way it was offered is a reason to keep the size, not to end the
+/// session.
 ///
-/// A server without the Display Control channel makes `prepare_resize` return
-/// `None`; the tab then keeps showing the frame at its own size, scaled.
+/// `Ok(true)` means the request left this end. `Ok(false)` means it could not
+/// be sent — no usable channel, an encoding failure, a backlogged sideband —
+/// and the caller keeps the size to try again on a later pass; the wait is
+/// bounded by `RESIZE_GIVE_UP`, after which the tab keeps showing the frame
+/// at its own size, scaled.
 fn ask_for_size(
     stage: &mut ActiveStage,
     framed: &mut Upgraded,
@@ -783,13 +795,23 @@ fn ask_for_size(
         // opened for the reliable variant, so this arm sees it not at all.
         Some(SoftSyncTunnelType::RELIABLE_UDP) if udp.is_some() => {
             let udp = udp.expect("the guard above is this branch");
+            let mut sent = true;
             for message in batch.messages() {
                 let bytes = message
                     .encode_unframed_pdu()
                     .map_err(|error| format!("{}: {error}", t("无法调整远程桌面大小", "cannot resize the remote desktop")))?;
                 let len = bytes.len();
-                udp.send(bytes);
+                // A dropped request is not a sent one: the caller keeps its
+                // `wanted` size and tries again on a later pass (or the
+                // sideband flags itself down and the session retries instead).
+                if !udp.send(bytes) {
+                    sent = false;
+                    break;
+                }
                 meter.sent(len);
+            }
+            if !sent {
+                return Ok(false);
             }
         }
         _ => {
