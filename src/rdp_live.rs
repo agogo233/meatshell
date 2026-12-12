@@ -33,8 +33,6 @@ use ironrdp_pdu::gcc::{ConnectionType, KeyboardType, MultiTransportFlags};
 use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use ironrdp_pdu::input::mouse::PointerFlags;
 use ironrdp_pdu::input::MousePdu;
-use ironrdp_core::encode_vec;
-use ironrdp_pdu::rdp::autodetect::AutoDetectRspPdu;
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
 use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
 use ironrdp_session::image::DecodedImage;
@@ -47,7 +45,7 @@ use crate::i18n::t;
 
 mod autodetect;
 mod udp;
-use self::autodetect::{flush_probe_summary_if_due, AutoDetectResponder};
+use self::autodetect::flush_probe_summary_if_due;
 use self::udp::UdpTunnel;
 
 /// How long a socket read may block before the worker looks for input again.
@@ -450,16 +448,14 @@ fn session_loop(
     // Same, for the first time the tunnel drain actually painted pixels: proves the
     // graphics channel's data reached the compositor.
     let mut first_tunnel_paint_logged = false;
-    // Continuous auto-detect probes that arrive over TCP; the tunnel's own
-    // probes are answered inside the sideband, next to its receipts.
-    let mut tcp_autodetect = AutoDetectResponder::default();
 
     loop {
         // Input first: a keystroke typed now should not wait for the next frame.
         // Everything queued is sent as one batch, so a drag does not turn into
         // one TLS record per pixel.
         let mut batch = Vec::new();
-        loop {
+
+    loop {
             match requests.try_recv() {
                 Ok(input) => merge(&mut batch, input),
                 Err(TryRecvError::Empty) => break,
@@ -611,9 +607,6 @@ fn session_loop(
         };
         meter.took(payload.len());
         last_tcp_recv = Some(std::time::Instant::now());
-        // A bandwidth window counts only the data received on the transport it
-        // runs on, so the tunnel's receipts stay inside the sideband.
-        tcp_autodetect.record_bytes(payload.len());
 
         if let Some(sequence) = reactivation.as_mut() {
             let step = |sequence: &mut ironrdp_connector::connection_activation::ConnectionActivationSequence,
@@ -706,20 +699,10 @@ fn session_loop(
                     }
                 }
                 ActiveStageOutput::Terminate(_) => terminated = true,
-                // A network probe the application owes an answer to ([MS-RDPBCGR]
-                // 2.2.14): without one, the server's estimate of this
-                // connection's speed stays at a pessimistic default.
-                ActiveStageOutput::AutoDetect(request) => {
-                    if let Some(response) =
-                        tcp_autodetect.respond(request.clone(), Some(std::time::Instant::now()))
-                    {
-                        let Ok(bytes) = encode_vec(&AutoDetectRspPdu::new(response)) else {
-                            continue;
-                        };
-                        framed.write_all(&bytes).map_err(write_error)?;
-                        meter.sent(bytes.len());
-                    }
-                }
+                // Network probes reach this point already answered: the pinned
+                // ironrdp-session replies to the RTT and bandwidth measurements
+                // inside its X.224 processor, so nothing is owed over TCP.
+                ActiveStageOutput::AutoDetect(_) => {}
                 // Anything else may still say something about the pointer (#625).
                 other => {
                     if let Some(pointer) = pointer_change(other) {
@@ -1517,14 +1500,12 @@ fn connector_config(config: &Config) -> ironrdp_connector::Config {
         // altogether (#625). Accelerated mode hands the bitmap over instead —
         // straight alpha, which is what the renderer wants.
         pointer_software_rendering: false,
-        // Advertise reliable UDP multitransport with Soft-Sync, or a willing
-        // server never sends its Initiate Multitransport Request and the
-        // session stays TCP-only — the single-digit-fps path over a VPN.
-        // ironrdp-blocking 0.12 still declines the request (E_ABORT), which
-        // MS-RDPBCGR 3.2.5.15.1 allows, so this only makes the server's UDP
-        // support visible in the connection log; wiring the actual transport
-        // comes later. FECR only: the lossy variant has no implementation in
-        // the RDP-UDP crates.
+        // Advertise reliable UDP multitransport with Soft-Sync: a willing
+        // server sends its Initiate Multitransport Request and the transport
+        // is wired through `UdpTunnel` (ironrdp-rdpeudp-tokio). Without the
+        // advertisement the server never asks and the session stays TCP-only
+        // — the single-digit-fps path over a VPN. FECR only: the lossy
+        // variant has no implementation in the RDP-UDP crates.
         multitransport_flags: Some(
             MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR | MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP,
         ),

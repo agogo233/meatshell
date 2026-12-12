@@ -1,16 +1,17 @@
-//! Answers to the network auto-detect probes ([\[MS-RDPBCGR\] 2.2.14]).
+//! Answers to the network auto-detect probes ([\[MS-RDPBCGR\] 2.2.14]) that
+//! ride the RDP-UDP sideband.
 //!
 //! The server measures RTT and bandwidth with those probes and paces its
-//! delivery around the results. Nobody in the IronRDP stack answers them:
-//! over TCP the stage surfaces the request to the application as an output,
-//! and over the reliable-UDP sideband the probes ride RDPEMT sub-headers that
-//! the tunnel passes through as opaque bytes, expecting the application to
-//! reply. A probe nobody answers leaves the server's estimate of this
-//! transport stuck at a pessimistic default, which is exactly how a whole
-//! desktop ends up trickling across the sideband instead of streaming.
+//! delivery around the results. Over the reliable-UDP sideband the probes
+//! ride RDPEMT sub-headers that the tunnel passes through as opaque bytes,
+//! expecting the application to reply. A probe nobody answers leaves the
+//! server's estimate of this transport stuck at a pessimistic default, which
+//! is exactly how a whole desktop ends up trickling across the sideband
+//! instead of streaming.
 //!
-//! Each transport keeps its own responder, because a bandwidth window counts
-//! only the data received on the transport it was opened on.
+//! Over TCP the pinned ironrdp-session answers the probes itself, inside its
+//! X.224 processor, so only the sideband keeps a responder. A bandwidth
+//! window counts only the data received on the transport it was opened on.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
