@@ -20,8 +20,8 @@ use ironrdp_blocking::Framed;
 use ironrdp_connector::credssp::{CredsspProcessGenerator, CredsspSequence, KerberosConfig};
 use ironrdp_connector::connection_activation::{ConnectionActivationFactory, ConnectionActivationState};
 use ironrdp_connector::{
-    ClientConnector, ClientConnectorState, ConnectionOutcome, ConnectionResult, Credentials,
-    MultitransportResult, Sequence as _, ServerName, State as _, Written,
+    ClientConnector, ClientConnectorState, ConnectionOutcome, ConnectionResult, ConnectorErrorKind,
+    Credentials, MultitransportResult, Sequence as _, ServerName, State as _, Written,
 };
 use ironrdp_pdu::WriteBuf;
 use ironrdp_displaycontrol::client::DisplayControlClient;
@@ -617,8 +617,9 @@ fn session_loop(
                 let mut buffer = WriteBuf::new();
                 let written = sequence.step(input, None, &mut buffer).map_err(|error| {
                     format!(
-                        "{}: {error}",
-                        t("无法重新协商远程桌面", "cannot renegotiate the remote desktop")
+                        "{}: {}",
+                        t("无法重新协商远程桌面", "cannot renegotiate the remote desktop"),
+                        error.report()
                     )
                 })?;
                 if let Written::Size(_) = written {
@@ -635,8 +636,9 @@ fn session_loop(
                 let mut buffer = WriteBuf::new();
                 let written = sequence.step(&[], None, &mut buffer).map_err(|error| {
                     format!(
-                        "{}: {error}",
-                        t("无法重新协商远程桌面", "cannot renegotiate the remote desktop")
+                        "{}: {}",
+                        t("无法重新协商远程桌面", "cannot renegotiate the remote desktop"),
+                        error.report()
                     )
                 })?;
                 if let Written::Size(_) = written {
@@ -679,7 +681,13 @@ fn session_loop(
 
         let outputs = stage
             .process(&mut image, action, &payload, None)
-            .map_err(|error| format!("{}: {error:?}", t("无法解析远程画面", "cannot decode the remote screen")))?;
+            .map_err(|error| {
+                format!(
+                    "{}: {}",
+                    t("无法解析远程画面", "cannot decode the remote screen"),
+                    error.report()
+                )
+            })?;
 
         let mut terminated = false;
         for output in &outputs {
@@ -1574,7 +1582,7 @@ fn handshake(config: &Config) -> Result<(ConnectionResult, Upgraded, Option<UdpT
     let mut connector = ClientConnector::new(connector_config(config), client_addr)
         .with_static_channel(dynamic);
     let should_upgrade = ironrdp_blocking::connect_begin(&mut framed, &mut connector)
-        .map_err(|error| format!("{}: {error}", t("握手失败", "the handshake failed")))?;
+        .map_err(|error| format!("{}: {}", t("握手失败", "the handshake failed"), error.report()))?;
 
     let stream = framed.into_inner_no_leftover();
     let (stream, server_public_key) = upgrade_tls(stream, &config.host)?;
@@ -1599,10 +1607,15 @@ fn handshake(config: &Config) -> Result<(ConnectionResult, Upgraded, Option<UdpT
         // attempts.
         rdp_udp_enabled() && !config.force_no_udp,
     )
-    .map_err(|error| format!("{}: {error}", t("登录远程桌面失败", "logging on to the remote desktop failed")))?;
-    let result = outcome
-        .into_connected()
-        .map_err(|error| format!("{}: {error}", t("服务器要求重定向", "the server asked for a redirection")))?;
+    .map_err(|error| logon_failure(&error, config))?
+    .into_connected()
+    .map_err(|error| {
+        format!(
+            "{}: {}",
+            t("服务器要求重定向", "the server asked for a redirection"),
+            error.report()
+        )
+    })?;
 
     // From here on the worker polls: short reads, then look for input. The
     // timeout must be set on the very socket the loop reads from: setting it
@@ -1803,6 +1816,34 @@ fn resolve_generator(
             }
         }
     }
+}
+
+/// Why a logon failed, in words the card can act on.
+///
+/// IronRDP's `Display` stops at the stage — `[CredSSP] CredSSP` — and keeps the
+/// actual cause (a refused password, a certificate the server will not accept,
+/// an account that may not log on here) in the source chain, which `{error}`
+/// never reaches. `report()` walks it, so the card says what went wrong instead
+/// of naming the same stage twice and leaving the user with nothing to try.
+fn logon_failure(error: &ironrdp_connector::ConnectorError, config: &Config) -> String {
+    let prefix = t(
+        "登录远程桌面失败",
+        "logging on to the remote desktop failed",
+    );
+    // CredSSP has nothing to present for an empty user name, so the far side
+    // never shows its own login form and the attempt dies before anything can
+    // be read back. Point at the setting that is missing instead of relaying
+    // that bare rejection.
+    if config.user.trim().is_empty() && matches!(error.kind(), ConnectorErrorKind::Credssp(_)) {
+        return format!(
+            "{prefix}: {}",
+            t(
+                "会话没有填写用户名，而服务端要求先登录（NLA）",
+                "the session has no user name, and the server requires a logon first (NLA)"
+            )
+        );
+    }
+    format!("{prefix}: {}", error.report())
 }
 
 fn upgrade_tls(
@@ -2327,5 +2368,49 @@ mod tests {
         // Everything else is a picture update, not a statement about the
         // pointer: it must not repaint the cursor on every frame.
         assert!(pointer_change(&ActiveStageOutput::ResponseFrame(Vec::new())).is_none());
+    }
+
+    fn config_for(user: &str) -> Config {
+        Config {
+            host: "10.0.0.2".to_owned(),
+            port: 3389,
+            user: user.to_owned(),
+            domain: String::new(),
+            password: String::new(),
+            width: 1280,
+            height: 720,
+            gfx: false,
+            avc444: false,
+            force_no_udp: false,
+        }
+    }
+
+    /// `[CredSSP] CredSSP` is what a failed logon used to say on the card: the
+    /// stage named twice and the reason — a refused password, a certificate the
+    /// server will not accept — left in the source chain, where `{error}` never
+    /// reaches. A user cannot act on that, so the cause has to travel with it.
+    #[test]
+    fn a_failed_logon_carries_its_cause_into_the_card() {
+        let error = ironrdp_connector::ConnectorError::new("test", ConnectorErrorKind::General);
+        let message = logon_failure(&error, &config_for("alice"));
+
+        assert!(
+            message.contains("general error"),
+            "the card lost the cause and named the stage instead: {message}"
+        );
+    }
+
+    /// A logon that failed before CredSSP has nothing to do with an empty user
+    /// name — a missing host, a refused certificate — and must not be blamed on
+    /// the session settings.
+    #[test]
+    fn an_empty_user_name_is_only_blamed_when_credssp_is_what_failed() {
+        let error = ironrdp_connector::ConnectorError::new("test", ConnectorErrorKind::General);
+        let message = logon_failure(&error, &config_for(""));
+
+        assert!(
+            message.contains("general error"),
+            "a failure that never reached the logon was reported as a missing user name: {message}"
+        );
     }
 }
