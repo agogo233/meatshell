@@ -917,6 +917,18 @@ pub(crate) fn open_window(
         });
     }
     {
+        // The hint card is already closed by then; jump to the rendering page
+        // of the settings dialog (#live-resize).
+        let weak = window.as_weak();
+        window.on_renderer_hint_goto_settings(move || {
+            let Some(w) = weak.upgrade() else {
+                return;
+            };
+            w.set_interface_start_page("renderer".into());
+            w.set_interface_open(true);
+        });
+    }
+    {
         let store = store.clone();
         window.on_persist_sidebar_width(move |w| {
             let mut s = store.borrow_mut();
@@ -4035,6 +4047,44 @@ pub(crate) fn open_window(
     // buttons can come up blank until the next Occluded/Focus event triggers
     // a redraw (regression from window.run() → run_event_loop(), #multi-window).
     refresh_revealed_main_window(window.as_weak());
+
+    // One-time GPU renderer hint (#live-resize): a Windows install still on the
+    // CPU renderer, whose displays are numerous / high-DPI or very large,
+    // repaints the whole window on the CPU for every border-drag resize and
+    // lags the desktop — nudge such users toward the GPU renderer exactly
+    // once; the shown-flag is persisted so it never repeats.
+    #[cfg(windows)]
+    {
+        let hint_due = !cascade
+            && {
+                let s = store.borrow();
+                !s.renderer_gpu_hint_shown() && s.renderer_mode() == "software"
+            }
+            && window
+                .window()
+                .with_winit_window(|ww| {
+                    let many = ww.available_monitors().count() > 1;
+                    let scaled = ww.scale_factor() > 1.0;
+                    let wide = ww
+                        .current_monitor()
+                        .or_else(|| ww.primary_monitor())
+                        .is_some_and(|m| m.size().width >= 2560);
+                    many || scaled || wide
+                })
+                .unwrap_or(false);
+        if hint_due {
+            let mut s = store.borrow_mut();
+            s.set_renderer_gpu_hint_shown(true);
+            let _ = s.save();
+            let weak = window.as_weak();
+            // Let the first paint settle before covering the screen with a card.
+            slint::Timer::single_shot(std::time::Duration::from_secs(1), move || {
+                if let Some(w) = weak.upgrade() {
+                    w.set_renderer_hint_open(true);
+                }
+            });
+        }
+    }
 
     Ok(window_id)
 }

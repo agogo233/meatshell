@@ -1168,3 +1168,15 @@ msgstr "Frame rate"
 
 msgid "Session traffic"
 msgstr "Session traffic"
+
+msgid "GPU renderer recommended here"
+msgstr "GPU renderer recommended here"
+
+msgid "MeatShell is using the CPU renderer. Dragging the window border repaints the whole window on the CPU, which can lag on large or high-DPI external displays. You can switch to the GPU renderer under Settings → Interface → Rendering; it applies after a restart, and you can switch back if text looks blurred."
+msgstr "MeatShell is using the CPU renderer. Dragging the window border repaints the whole window on the CPU, which can lag on large or high-DPI external displays. You can switch to the GPU renderer under Settings → Interface → Rendering; it applies after a restart, and you can switch back if text looks blurred."
+
+msgid "Not now"
+msgstr "Not now"
+
+msgid "Open rendering settings"
+msgstr "Open rendering settings"

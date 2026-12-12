@@ -669,6 +669,7 @@ export component AppWindow inherits Window {
             ? 40px
             : root.central-inset-top + 40px + root.titlebar-inset + Theme.signal-band-h) + root.toolbar-y-off;
     in-out property <bool> about-open: false;     // centered About dialog
+    in-out property <bool> renderer-hint-open: false; // one-time GPU renderer hint card
     callback open-repo();                          // open the project's GitHub page
     in-out property <bool> shortcuts-open: false; // centered keyboard-shortcuts dialog (#103)
     // Customisable shortcuts: rows set by Rust; `shortcut-recording` is the
@@ -1544,6 +1545,7 @@ export component AppWindow inherits Window {
         root.batch-import-open ? ModalKind.batch-import :
         root.dialog-open ? ModalKind.session :
         root.quick-cmd-manage-open ? ModalKind.quick-commands :
+        root.renderer-hint-open ? ModalKind.renderer-hint :
         root.interface-open ? ModalKind.settings :
         root.about-open ? ModalKind.about :
         root.shortcuts-open ? ModalKind.shortcuts : ModalKind.none;
@@ -1698,6 +1700,8 @@ export component AppWindow inherits Window {
     callback terminal-output-hover(string /* tab-id */, bool /* hovered */);
     // Notifies Rust of a PTY resize (pixel dimensions; Rust converts to cols/rows).
     callback terminal-resize(string /* tab-id */, float /* width-px */, float /* height-px */);
+    // The one-time GPU renderer hint card jumps to the rendering settings page.
+    callback renderer-hint-goto-settings();
 
     // --- SFTP callbacks ---------------------------------------------------
     // Navigate to a new remote directory (or ".." to go up).
@@ -5938,6 +5942,83 @@ export component AppWindow inherits Window {
                         text: "MIT / Apache-2.0";
                         color: Theme.text-muted;
                         font-size: Theme.fs-xs;
+                    }
+                }
+            }
+        }
+    }
+
+    // --- One-time GPU renderer hint (Windows software installs, #live-resize) ---
+    // Shown once on a high-DPI / multi-monitor / large-display machine still on
+    // the CPU renderer, where border-drag resizes repaint the whole window on
+    // the CPU and lag the desktop. Rust opens it and records the "shown" flag.
+    ModalLayer {
+        width: parent.width;
+        height: parent.height;
+        is-open: root.renderer-hint-open;
+        is-mac: root.is-mac;
+        covered: root.active-modal != ModalKind.renderer-hint;
+        cancel-requested => { root.renderer-hint-open = false; }
+        background: #00000080;            // dim backdrop
+        dismiss-on-backdrop: true;
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 480px;
+            height: 240px;
+            background: Theme.popup-bg;
+            border-radius: Theme.radius-lg;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #000000a0;
+
+            // Swallow clicks so the backdrop doesn't close when clicking inside.
+            TouchArea {}
+
+            // Close (×) in the top-right corner.
+            Rectangle {
+                x: parent.width - 30px;
+                y: 8px;
+                width: 22px; height: 22px;
+                border-radius: Theme.radius-sm;
+                background: rh-close-ta.has-hover ? Theme.bg-hover : transparent;
+                rh-close-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.renderer-hint-open = false; }
+                }
+                Text { text: "\u{E5CD}"; font-family: "Material Icons";
+                       color: Theme.text-secondary; font-size: Theme.fs-sm;
+                       horizontal-alignment: center; vertical-alignment: center; }
+            }
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 10px;
+                Text {
+                    text: @tr("GPU renderer recommended here");
+                    color: Theme.text-primary; font-size: Theme.fs-lg; font-weight: 700;
+                }
+                Text {
+                    text: @tr("MeatShell is using the CPU renderer. Dragging the window border repaints the whole window on the CPU, which can lag on large or high-DPI external displays. You can switch to the GPU renderer under Settings → Interface → Rendering; it applies after a restart, and you can switch back if text looks blurred.");
+                    color: Theme.text-secondary; font-size: Theme.fs-sm;
+                    wrap: word-wrap;
+                }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    GhostButton {
+                        text: @tr("Not now");
+                        clicked => { root.renderer-hint-open = false; }
+                    }
+                    PrimaryButton {
+                        text: @tr("Open rendering settings");
+                        clicked => {
+                            root.renderer-hint-open = false;
+                            root.renderer-hint-goto-settings();
+                        }
                     }
                 }
             }

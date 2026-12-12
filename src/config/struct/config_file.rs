@@ -190,6 +190,10 @@ pub struct ConfigFile {
     /// software/femtovg/skia. Missing or foreign-platform values use the platform default.
     #[serde(default)]
     pub renderer_mode: String,
+    /// Whether the one-time "GPU renderer for high-DPI / multi-monitor" hint was
+    /// already shown (Windows software-renderer installs).
+    #[serde(default)]
+    pub renderer_gpu_hint_shown: bool,
     /// Terminal font family. Empty = the built-in default ("Meatshell Mono").
     #[serde(default)]
     pub font_family: String,

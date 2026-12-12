@@ -1436,6 +1436,17 @@ impl ConfigStore {
         };
     }
 
+    /// Whether the one-time "switch to a GPU renderer" hint was already shown
+    /// to a Windows software-renderer install running on a high-DPI or
+    /// multi-monitor setup.
+    pub fn renderer_gpu_hint_shown(&self) -> bool {
+        self.cache.renderer_gpu_hint_shown
+    }
+
+    pub fn set_renderer_gpu_hint_shown(&mut self, v: bool) {
+        self.cache.renderer_gpu_hint_shown = v;
+    }
+
     /// Terminal font family ("" = built-in default).
     pub fn font_family(&self) -> &str {
         &self.cache.font_family

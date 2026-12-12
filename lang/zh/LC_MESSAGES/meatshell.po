@@ -1164,3 +1164,15 @@ msgstr "帧率"
 
 msgid "Session traffic"
 msgstr "会话带宽"
+
+msgid "GPU renderer recommended here"
+msgstr "建议使用 GPU 渲染器"
+
+msgid "MeatShell is using the CPU renderer. Dragging the window border repaints the whole window on the CPU, which can lag on large or high-DPI external displays. You can switch to the GPU renderer under Settings → Interface → Rendering; it applies after a restart, and you can switch back if text looks blurred."
+msgstr "MeatShell 当前使用 CPU 渲染器。拖动窗口边框时整窗由 CPU 重绘，在大屏或高 DPI 外接显示器上可能卡顿。可在 设置 → 界面 → 渲染 中切换为 GPU 渲染器（重启后生效）；若切换后文字模糊，可随时切回软件渲染。"
+
+msgid "Not now"
+msgstr "暂不"
+
+msgid "Open rendering settings"
+msgstr "打开渲染设置"
