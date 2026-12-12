@@ -2167,6 +2167,7 @@ pub(crate) fn wire_session_callbacks(
                     raw: std::collections::VecDeque::new(),
                     session_log: None,
                     session_log_spec: session_log_spec(&session),
+                    reflow_gen: 0,
                 })),
             );
             // Session logging (#265): open the transcript before the first

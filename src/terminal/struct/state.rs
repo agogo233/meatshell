@@ -80,6 +80,11 @@ pub(crate) struct TermBuffer {
     pub(crate) session_log: Option<crate::terminal::SessionLogger>,
     /// How to open that log; `None` for buffers that can never be logged.
     pub(crate) session_log_spec: Option<crate::terminal::SessionLogSpec>,
+    /// Monotonic generation of the off-thread reflow jobs scheduled for this
+    /// buffer. A finished job only transplants into the live buffer while it
+    /// still carries the generation it was scheduled under, so a resize that
+    /// settled mid-flight wins and the stale replay is dropped.
+    pub(crate) reflow_gen: u64,
 }
 
 #[derive(Clone, Copy, PartialEq)]

@@ -1029,7 +1029,7 @@ pub(crate) fn wire_key_input(
                     let settled: Vec<(String, (u32, u32))> = pending.borrow_mut().drain().collect();
                     for (tab, (cols, rows)) in settled {
                         tracing::debug!("terminal_resize tab={} cols={} rows={}", tab, cols, rows);
-                        apply_terminal_resize(&handles, &bufs, &last, &tab, cols, rows);
+                        apply_terminal_resize(&handles, &bufs, &last, &tab, cols, rows, &weak);
                         // Re-render so the reflowed (or resized) grid shows at once
                         // instead of waiting for the next remote output (#169).
                         if let Some(win) = weak.upgrade() {

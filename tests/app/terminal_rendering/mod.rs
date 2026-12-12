@@ -52,6 +52,7 @@ fn make_buf(
         raw: std::collections::VecDeque::new(),
         session_log: None,
         session_log_spec: None,
+        reflow_gen: 0,
     }
 }
 

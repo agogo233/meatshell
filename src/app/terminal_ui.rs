@@ -271,29 +271,95 @@ pub(super) fn apply_terminal_resize(
     tab_id: &str,
     cols: u32,
     rows: u32,
+    weak_win: &slint::Weak<AppWindow>,
 ) {
     *lock_or_recover(&last_term_size) = (cols, rows);
     if let Some(handle) = handles.borrow().get(tab_id) {
         handle.resize(cols, rows);
     }
-    if let Some(h) = term_buf(bufs, tab_id) {
-        let mut buf = lock_or_recover(&h);
-        let (old_rows, old_cols) = buf.parser.screen().dims();
-        let (new_rows, new_cols) = (rows as u16, cols as u16);
-        if (new_rows, new_cols) != (old_rows, old_cols) {
-            if buf.parser.screen().alternate_screen() {
-                // Alt-screen (tmux/vim/btop): the remote redraws the whole screen
-                // on SIGWINCH, so just resize the grid and let that redraw fill it.
-                buf.parser.screen_mut().set_dims(new_rows, new_cols);
-            } else {
-                // Reflow already-printed output to the new width by replaying the
-                // byte stream — vt100's set_size only truncates/pads (#169).
-                buf.reflow(new_rows, new_cols);
-            }
+    let Some(h) = term_buf(bufs, tab_id) else {
+        return;
+    };
+    let mut buf = lock_or_recover(&h);
+    let (old_rows, old_cols) = buf.parser.screen().dims();
+    let (new_rows, new_cols) = (rows as u16, cols as u16);
+    if (new_rows, new_cols) != (old_rows, old_cols) {
+        if buf.parser.screen().alternate_screen() {
+            // Alt-screen (tmux/vim/btop): the remote redraws the whole screen
+            // on SIGWINCH, so just resize the grid and let that redraw fill it.
+            buf.parser.screen_mut().set_dims(new_rows, new_cols);
             // The pre/post-resize screens differ; drop the scroll-detection
             // snapshot so the next output isn't mis-read as a scroll.
             buf.prev.clear();
+        } else {
+            // Reflow already-printed output to the new width by replaying the
+            // byte stream — vt100's set_size only truncates/pads (#169). The
+            // full raw replay (up to `RAW_CAP`) is heavy enough to stall the
+            // event loop on long sessions, so it runs off-thread; the grid
+            // shows the `set_dims` placeholder until `reflow_settled` lands.
+            let gen = buf.bump_reflow_gen();
+            let snap = buf.reflow_snapshot();
+            buf.parser.screen_mut().set_dims(new_rows, new_cols);
+            // The pre/post-resize screens differ; drop the scroll-detection
+            // snapshot so the next output isn't mis-read as a scroll.
+            buf.prev.clear();
+            drop(buf);
+            let snap_raw: Vec<u8> = snap.raw.iter().copied().collect();
+            let h2 = h.clone();
+            let bufs2 = bufs.clone();
+            let weak2 = weak_win.clone();
+            let tab2 = tab_id.to_string();
+            std::thread::spawn(move || {
+                snap.reflow(new_rows, new_cols);
+                let _ = slint::invoke_from_event_loop(move || {
+                    reflow_settled(&h2, &bufs2, &weak2, &tab2, gen, snap, snap_raw, new_rows, new_cols);
+                });
+            });
         }
+    }
+}
+
+/// Land one finished off-thread reflow replay into the live buffer, then
+/// re-render so the reflowed grid shows without waiting for the next remote
+/// output. The replay is only transplantable while the retained stream is
+/// byte-identical to the snapshot — live output appends to `raw` and
+/// `CSI 3J`/`CSI 2J` trims it from the front (both are exactly today's
+/// synchronous reflow semantics, so a busy terminal is never slower than
+/// before). A newer resize or an alt-screen switch likewise voids the job.
+pub(super) fn reflow_settled(
+    h: &TermBufferHandle,
+    bufs: &TermBuffers,
+    weak_win: &slint::Weak<AppWindow>,
+    tab_id: &str,
+    gen: u64,
+    replayed: TermBuffer,
+    snap_raw: Vec<u8>,
+    rows: u16,
+    cols: u16,
+) {
+    let mut live = lock_or_recover(h);
+    if live.reflow_gen != gen {
+        // A newer resize settled while this job ran; its replay wins.
+        return;
+    }
+    if live.parser.screen().alternate_screen() {
+        // The program entered the alt screen after the snapshot: its SIGWINCH
+        // redraw owns the grid, so the normal-screen replay is obsolete.
+        return;
+    }
+    // The stream moved if new output appended or the front was trimmed while
+    // the job ran — compare through a collected Vec (the sync reflow pays
+    // the same copy), which is exactly today's behaviour for a busy terminal.
+    let live_raw: Vec<u8> = live.raw.iter().copied().collect();
+    if live_raw != snap_raw {
+        // Fall back to the synchronous replay, which is exactly the
+        // pre-change behaviour for a busy terminal.
+        live.reflow(rows, cols);
+    } else {
+        live.transplant_reflow(replayed);
+    }
+    if let Some(win) = weak_win.upgrade() {
+        rebuild_tab_display(&win, bufs, tab_id);
     }
 }
 
