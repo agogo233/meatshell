@@ -160,6 +160,12 @@ pub enum AuthMethod {
     Agent,
 }
 
+impl Default for AuthMethod {
+    fn default() -> Self {
+        AuthMethod::Password
+    }
+}
+
 impl AuthMethod {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -188,6 +194,7 @@ pub struct Session {
     pub host: String,
     pub port: u16,
     pub user: String,
+    #[serde(default)]
     pub auth: AuthMethod,
     #[serde(default)]
     pub password: Secret,
