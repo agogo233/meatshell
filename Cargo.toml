@@ -207,7 +207,6 @@ ironrdp-rdpdr-native = { path = "vendor/ironrdp-rdpdr-native" }
 # The static-channel trait the RDPDR and rdpsnd processors are registered
 # through (`ClientConnector::with_static_channel`), and the `AsAny` bound that
 # trait carries.
-ironrdp-core = "0.3"
 ironrdp-svc = "0.10"
 ironrdp-cliprdr = "0.9.1"
 ironrdp-cliprdr-native = "0.9.1"
