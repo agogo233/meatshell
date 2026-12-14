@@ -623,6 +623,7 @@ pub(crate) fn open_window(
     // Interface setting: always ask where to save on download (#87). Read live
     // by the download handler from the window property, so just set + persist.
     window.set_download_always_ask(store.borrow().download_always_ask());
+    window.set_download_resume(store.borrow().download_resume());
     window.set_paste_confirm_enabled(store.borrow().paste_confirm_enabled());
     // Opt-in right-click copy or paste (upstream bf9c296). The window property
     // is read live by the right-click handler in key_input.rs.
@@ -662,6 +663,14 @@ pub(crate) fn open_window(
         window.on_set_download_always_ask(move |ask| {
             let mut s = store.borrow_mut();
             s.set_download_always_ask(ask);
+            let _ = s.save();
+        });
+    }
+    {
+        let store = store.clone();
+        window.on_set_download_resume(move |resume| {
+            let mut s = store.borrow_mut();
+            s.set_download_resume(resume);
             let _ = s.save();
         });
     }

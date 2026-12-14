@@ -430,7 +430,7 @@ fn download_into_local_pane(
     };
     if let Ok(handles) = sftp_handles.lock() {
         if let Some(handle) = handles.get(tab_id) {
-            handle.download_into(remotes, local_dir, conflict);
+            handle.download_into(remotes, local_dir, conflict, window.get_download_resume());
             window.set_download_open(true);
         }
     }
@@ -915,12 +915,13 @@ pub(super) fn wire_sftp_callbacks(
                 .map(|(d, n)| (Some(d), n))
                 .unwrap_or((None, Vec::new()));
             // "Always ask" (#87) forces the folder picker, ignoring the preset.
-            let (preset, always_ask) = weak
+            let (preset, always_ask, resume) = weak
                 .upgrade()
                 .map(|w| {
                     (
                         w.get_download_dir().to_string(),
                         w.get_download_always_ask(),
+                        w.get_download_resume(),
                     )
                 })
                 .unwrap_or_default();
@@ -935,7 +936,7 @@ pub(super) fn wire_sftp_callbacks(
                         } else if let Some(conflict) =
                             choose_download_conflict(&remote_path, &preset, dedup)
                         {
-                            h.download(remote_path, preset, conflict, dedup);
+                            h.download(remote_path, preset, conflict, dedup, resume);
                             dispatched = true;
                         }
                     }
@@ -971,7 +972,7 @@ pub(super) fn wire_sftp_callbacks(
                             } else if let Some(conflict) =
                                 choose_download_conflict(&remote_path, &local_dir, dedup)
                             {
-                                h.download(remote_path, local_dir, conflict, dedup);
+                                h.download(remote_path, local_dir, conflict, dedup, resume);
                                 dispatched = true;
                             }
                         }
@@ -1479,6 +1480,7 @@ pub(super) fn wire_sftp_callbacks(
                 .collect();
             let preset = w.get_download_dir().to_string();
             let always_ask = w.get_download_always_ask();
+            let resume = w.get_download_resume();
             if !always_ask && !preset.is_empty() {
                 let mut dispatched = false;
                 if let Ok(handles) = sftp_handles.lock() {
@@ -1488,7 +1490,7 @@ pub(super) fn wire_sftp_callbacks(
                             if let Some(conflict) =
                                 choose_download_conflict(&paths[0], &preset, dedup)
                             {
-                                h.download(paths[0].clone(), preset.clone(), conflict, dedup);
+                                h.download(paths[0].clone(), preset.clone(), conflict, dedup, resume);
                                 dispatched = true;
                             }
                         } else {
@@ -1519,7 +1521,7 @@ pub(super) fn wire_sftp_callbacks(
                                     if let Some(conflict) =
                                         choose_download_conflict(&paths[0], &dir, dedup)
                                     {
-                                        h.download(paths[0].clone(), dir.clone(), conflict, dedup);
+                                        h.download(paths[0].clone(), dir.clone(), conflict, dedup, resume);
                                         dispatched = true;
                                     }
                                 } else {

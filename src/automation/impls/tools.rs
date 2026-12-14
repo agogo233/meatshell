@@ -452,6 +452,9 @@ async fn download_file(arguments: &Value, frontend: Frontend) -> Result<Value> {
             conflict: crate::sftp::DownloadConflict::Replace,
             // Unused for `Replace`; kept aligned with the overwrite intent.
             policy: crate::sftp::DedupPolicy::Overwrite,
+            // No sidecar for automation: a `download_file` to an existing
+            // target reports the conflict instead of appending to it.
+            resume: false,
         },
         false,
         args.target.timeout,

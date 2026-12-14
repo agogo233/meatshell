@@ -1,5 +1,6 @@
 #[path = "impls/common.rs"]
 mod common;
+mod partial;
 #[path = "impls/elevation.rs"]
 mod elevation;
 #[path = "impls/scp.rs"]

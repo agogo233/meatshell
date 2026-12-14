@@ -35,6 +35,8 @@ pub enum SftpCommand {
         /// Applied by the worker if the target appears after the caller's
         /// existence check (the race the check alone cannot close).
         policy: DedupPolicy,
+        /// Resume an interrupted download from a verified partial file.
+        resume: bool,
     },
     /// Download entries straight into one local directory (the dual-pane view):
     /// files are written one after another under their own names — no remote
@@ -43,6 +45,7 @@ pub enum SftpCommand {
         remotes: Vec<String>,
         local_dir: String,
         conflict: DownloadConflict,
+        resume: bool,
     },
     /// Multi-select download (#100): tar the named entries under `remote_dir`
     /// into one archive on the remote, download it, then delete the temp.

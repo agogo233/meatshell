@@ -72,12 +72,14 @@ impl SftpHandle {
         local_dir: String,
         conflict: DownloadConflict,
         policy: DedupPolicy,
+        resume: bool,
     ) {
         let _ = self.commands.send(SftpCommand::Download {
             remote,
             local_dir,
             conflict,
             policy,
+            resume,
         });
     }
     pub fn download_archive(&self, remote_dir: String, names: Vec<String>, local_dir: String) {
@@ -93,11 +95,13 @@ impl SftpHandle {
         remotes: Vec<String>,
         local_dir: String,
         conflict: DownloadConflict,
+        resume: bool,
     ) {
         let _ = self.commands.send(SftpCommand::DownloadInto {
             remotes,
             local_dir,
             conflict,
+            resume,
         });
     }
     pub fn cancel_transfer(&self, id: String) {
@@ -554,7 +558,8 @@ async fn run_sftp(
                         session.host,
                         session.port
                     );
-                    let handle = std::sync::Arc::new(SftpLink::new(handle, elevation));
+                            let source = format!("{}\0{}\0{}\0{}", session.id, addr, user, elevation.label());
+                            let handle = std::sync::Arc::new(SftpLink::new(handle, elevation, source));
                     let _ = events.send(SessionEvent::SftpStatus(
                         t(
                             "已切换 SCP 模式（服务器未提供 SFTP）...",
@@ -596,7 +601,8 @@ async fn run_sftp(
                                 session.port
                             );
                             scp_fallback_mark(key);
-                            let handle = std::sync::Arc::new(SftpLink::new(handle, elevation));
+                    let source = format!("{}\0{}\0{}\0{}", session.id, addr, user, elevation.label());
+                    let handle = std::sync::Arc::new(SftpLink::new(handle, elevation, source));
                             let _ = events.send(SessionEvent::SftpStatus(
                                 t(
                                     "已切换 SCP 模式（服务器未提供 SFTP）...",
@@ -656,7 +662,8 @@ async fn run_sftp(
     // Share the session + connection so transfers can run on their own task,
     // leaving the command loop free to list/switch directories meanwhile (#116-2).
     let sftp = std::sync::Arc::new(sftp);
-    let handle = std::sync::Arc::new(SftpLink::new(handle, elevation));
+    let source = format!("{}\0{}\0{}\0{}", session.id, addr, user, elevation.label());
+    let handle = std::sync::Arc::new(SftpLink::new(handle, elevation, source));
 
     let home = sftp
         .canonicalize(".")
@@ -938,6 +945,7 @@ async fn run_sftp(
                 local_dir,
                 conflict,
                 policy,
+                resume,
             } => {
                 // Run on its own task so the command loop stays free to list /
                 // switch directories during the transfer (#116-2).
@@ -1002,6 +1010,7 @@ async fn run_sftp(
                             &cancels_done,
                             rate_kbps,
                             preserve_mtime,
+                            resume,
                         )
                         .await
                         {
@@ -1073,6 +1082,7 @@ async fn run_sftp(
                             preserve_mtime,
                             conflict == DownloadConflict::Fail,
                             false,
+                            resume,
                         )
                         .await
                         {
@@ -1120,6 +1130,7 @@ async fn run_sftp(
                 remotes,
                 local_dir,
                 conflict,
+                resume,
             } => {
                 // Dual-pane "← 下载": pre-enumerate every selected entry (folders
                 // expand into per-file jobs), reveal the whole queue in the
@@ -1207,7 +1218,7 @@ async fn run_sftp(
                         &events,
                         &handle,
                         &sftp,
-                        BatchKind::Download,
+                        BatchKind::Download { resume },
                         rate_kbps,
                         preserve_mtime,
                     )
@@ -1311,6 +1322,7 @@ async fn run_sftp(
                             &cancel,
                             rate_kbps,
                             preserve_mtime,
+                            false,
                             false,
                             false,
                         )
@@ -2082,6 +2094,7 @@ async fn run_sftp(
                     queue.preserve_mtime,
                     false,
                     false,
+                    false,
                 )
                 .await
                 {
@@ -2743,6 +2756,9 @@ async fn run_scp_browse(
                 local_dir,
                 conflict,
                 policy,
+                // The SCP engine has no sidecar path: resume stays unhandled
+                // here and is dropped with the channel close.
+                resume: _,
             } => {
                 // The SCP twin of the SFTP Download arm: same conflict chain,
                 // same rows, same cancel registration (#100, #116-2).
@@ -2914,6 +2930,8 @@ async fn run_scp_browse(
                 remotes,
                 local_dir,
                 conflict,
+                // SCP twin: no sidecar, resume is dropped with the channel.
+                resume: _,
             } => {
                 // Dual-pane "← 下载": one task, entries one after another —
                 // the SCP twin of the SFTP DownloadInto arm.
@@ -6252,7 +6270,8 @@ async fn stage_remote_for_copy(
             // A staging copy must be complete before it is forwarded to the
             // target session: batch failures/cancels are errors here, not tallies.
             let outcome =
-                download_dir(sftp, handle, remote, &local_parent, events, cancels, 0, false).await?;
+                download_dir(sftp, handle, remote, &local_parent, events, cancels, 0, false, false)
+                    .await?;
             if outcome.failed > 0 || outcome.cancelled > 0 {
                 anyhow::bail!(
                     "folder copy incomplete: {} failed, {} cancelled",
@@ -6263,71 +6282,7 @@ async fn stage_remote_for_copy(
         }
     } else {
         let local = local_path.to_string_lossy().to_string();
-        download_impl(
-            handle, remote, &local, &name, &id, events, &no_cancel, 0, false, false, false,
-        )
-        .await?;
-    }
-
-    Ok((local_path, cleanup_root))
-}
-
-/// Stage a remote entry into a local temp dir over the SCP wire-protocol
-/// engine (remote → local hop), ready to be forwarded to another session's
-/// `Upload` arm — the SCP twin of `stage_remote_for_copy`.
-async fn stage_remote_for_scp_copy(
-    handle: &SftpLink,
-    remote: &str,
-    events: &UnboundedSender<SessionEvent>,
-    rate_kbps: u32,
-    preserve_mtime: bool,
-) -> Result<(PathBuf, PathBuf)> {
-    let cleanup_root =
-        std::env::temp_dir().join(format!("meatshell-remote-copy-{}", Uuid::new_v4()));
-    tokio::fs::create_dir_all(&cleanup_root)
-        .await
-        .with_context(|| format!("failed to create temp dir {}", cleanup_root.display()))?;
-
-    let name = sanitize_filename(&base_name(remote));
-    let local_path = cleanup_root.join(&name);
-    let local_parent = cleanup_root.to_string_lossy().to_string();
-    let no_cancel = Arc::new(AtomicBool::new(false));
-    let id = Uuid::new_v4().to_string();
-    if scp_remote_is_dir(&handle.handle, remote).await {
-        tokio::fs::create_dir_all(&local_path)
-            .await
-            .with_context(|| format!("failed to create temp dir {}", local_path.display()))?;
-        let empty = scp_list_dir(handle, remote)
-            .await
-            .map(|entries| entries.is_empty())
-            .unwrap_or(false);
-        if !empty {
-            scp_download_dir(
-                &handle.handle,
-                remote,
-                &local_parent,
-                events,
-                rate_kbps,
-                preserve_mtime,
-                &no_cancel,
-            )
-            .await?;
-        }
-    } else {
-        let local = local_path.to_string_lossy().to_string();
-        scp_download_single(
-            &handle.handle,
-            remote,
-            &local,
-            &name,
-            &id,
-            events,
-            &no_cancel,
-            rate_kbps,
-            preserve_mtime,
-            false,
-        )
-        .await?;
+        download_impl(handle, remote, &local, &name, &id, events, &no_cancel, 0, false, false, false, false).await?;
     }
 
     Ok((local_path, cleanup_root))
@@ -6815,18 +6770,39 @@ impl RatePacer {
     }
 }
 
+/// A short SFTP reply is legal. Only a full block can advance a download.
+async fn read_download_block(
+    raw: &RawSftpSession,
+    handle: &str,
+    offset: u64,
+    length: usize,
+) -> Result<Vec<u8>> {
+    let mut data = Vec::with_capacity(length);
+    while data.len() < length {
+        let pos = offset + data.len() as u64;
+        let remaining = length - data.len();
+        let reply = raw
+            .read(handle, pos, remaining as u32)
+            .await
+            .context("read remote")?;
+        anyhow::ensure!(
+            !reply.data.is_empty() && reply.data.len() <= remaining,
+            "invalid SFTP read at offset {pos}"
+        );
+        data.extend_from_slice(&reply.data);
+    }
+    Ok(data)
+}
+
 /// Download a remote file over a dedicated, *pipelined* raw SFTP channel.
 ///
 /// The high-level reader issues one READ and waits for the reply before the
 /// next, so throughput is capped by the round-trip time (slow on any latent
 /// link). Here we keep many READ requests in flight at once, each tagged with
-/// its absolute offset so out-of-order completion is fine — mirroring
-/// `upload_pipelined`.
+/// its absolute offset. Write replies in request order to avoid holes.
 ///
 /// Returns `Ok(true)` when the whole file was written, or `Ok(false)` if the
-/// transfer was cancelled. In both the cancel and error cases the partial
-/// local file is removed so no half-downloaded junk is left behind.
-
+/// transfer was cancelled. Resumable downloads retain only a contiguous prefix.
 async fn download_impl(
     handle: &SftpLink,
     remote: &str,
@@ -6839,12 +6815,8 @@ async fn download_impl(
     preserve_mtime: bool,
     fail_if_exists: bool,
     already_queued: bool,
+    resume: bool,
 ) -> Result<bool> {
-    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-
-    const CHUNK: usize = 32 * 1024;
-    const MAX_INFLIGHT: usize = 32; // ~1 MB outstanding hides the RTT
-
     // At most MAX_PARALLEL_TRANSFERS channels at once; the rest wait (#554).
     // Folder batches already emitted their Queued rows during enumeration.
     let Some(_slot) = (if already_queued {
@@ -6859,54 +6831,102 @@ async fn download_impl(
         .open_stream(&handle.handle)
         .await
         .context("open sftp download channel")?;
-    let raw = Arc::new(RawSftpSession::new(stream));
+    let raw = RawSftpSession::new(stream);
     raw.init().await.context("sftp download handshake")?;
 
-    let remote_attrs = raw.stat(remote).await.ok();
-    let total = remote_attrs
-        .as_ref()
-        .and_then(|a| a.attrs.size)
-        .unwrap_or(0);
-    let remote_mtime = remote_attrs.as_ref().and_then(|a| a.attrs.mtime);
+    download_stream(
+        &raw,
+        &handle.source,
+        remote,
+        local,
+        name,
+        id,
+        events,
+        cancel,
+        rate_kbps,
+        preserve_mtime,
+        fail_if_exists,
+        resume,
+    )
+    .await
+}
+
+async fn download_stream(
+    raw: &RawSftpSession,
+    source: &str,
+    remote: &str,
+    local: &str,
+    name: &str,
+    id: &str,
+    events: &UnboundedSender<SessionEvent>,
+    cancel: &Arc<AtomicBool>,
+    rate_kbps: u32,
+    preserve_mtime: bool,
+    fail_if_exists: bool,
+    resume: bool,
+) -> Result<bool> {
+    use tokio::io::AsyncWriteExt;
+
+    const CHUNK: usize = 32 * 1024;
+    const MAX_INFLIGHT: usize = 32; // ~1 MB outstanding hides the RTT
+
+    let attrs = raw.stat(remote).await.ok().map(|reply| reply.attrs);
+    let total = attrs.as_ref().and_then(|a| a.size).unwrap_or(0);
+    let mtime = attrs.and_then(|a| a.mtime);
     let fhandle = raw
         .open(remote, OpenFlags::READ, FileAttributes::default())
         .await
         .with_context(|| format!("open remote {remote}"))?
         .handle;
-    let mut local_file = if fail_if_exists {
-        // Atomic create-if-absent: no exists()-then-write race window, and no
-        // file is left behind when the target already exists.
-        tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(local)
-            .await
-            .with_context(|| {
-                format!(
-                    "{}: {}",
-                    t("下载目标文件已存在", "download target already exists"),
-                    local
-                )
-            })?
+    // `fail_if_exists` keeps its "the target must not exist" promise: no
+    // sidecar is read or written, so an interrupted download leaves the
+    // existing target exactly as it was.
+    let partial = if fail_if_exists {
+        None
     } else {
-        tokio::fs::File::create(local)
-            .await
-            .with_context(|| format!("create local {local}"))?
+        super::partial::path(local, source, remote, total, mtime, resume)
     };
-
-    emit_transfer(events, id, name, false, 0, total, 0, "");
-
+    let (mut local_file, mut done) = if let Some(path) = &partial {
+        super::partial::open(path, total).await?
+    } else {
+        let file = if fail_if_exists {
+            // Atomic create-if-absent: no exists()-then-write race window, and
+            // no file is left behind when the target already exists.
+            tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(local)
+                .await
+                .with_context(|| {
+                    format!(
+                        "{}: {}",
+                        t("下载目标文件已存在", "download target already exists"),
+                        local
+                    )
+                })?
+        } else {
+            tokio::fs::File::create(local)
+                .await
+                .with_context(|| format!("create local {local}"))?
+        };
+        (file, 0)
+    };
+    if done > 0 {
+        let start = done.saturating_sub(CHUNK as u64);
+        let tail = read_download_block(raw, &fhandle, start, (done - start) as usize).await?;
+        done = super::partial::verify_tail(&mut local_file, start, &tail).await?;
+    }
     // Token-bucket pacer: `rate_kbps` KiB/s, refilled per 100 ms window.
     let mut pacer = RatePacer::new(rate_kbps);
-
-    let mut done: u64 = 0;
+    emit_transfer(events, id, name, false, done, total, 0, "");
     let mut last = Instant::now();
     let mut err: Option<anyhow::Error> = None;
     let mut cancelled = false;
 
     if total > 0 {
-        let mut next_off = 0u64;
-        let mut inflight = FuturesUnordered::new();
+        let mut next_off = done;
+        // Read concurrently but commit in order, so length is a safe restart offset.
+        let mut inflight = futures::stream::FuturesOrdered::new();
         loop {
             if cancel.load(Ordering::Relaxed) {
                 cancelled = true;
@@ -6914,44 +6934,19 @@ async fn download_impl(
             // Top up the pipeline with fresh READ requests.
             while !cancelled && err.is_none() && next_off < total && inflight.len() < MAX_INFLIGHT {
                 let off = next_off;
-                let want = ((total - off) as usize).min(CHUNK);
+                let want = (total - off).min(CHUNK as u64) as usize;
                 next_off += want as u64;
-                let raw2 = raw.clone();
-                let h = fhandle.clone();
-                inflight.push(async move {
-                    // Fill the whole chunk, coping with short reads.
-                    let mut data = Vec::with_capacity(want);
-                    let mut o = off;
-                    let end = off + want as u64;
-                    while o < end {
-                        match raw2.read(h.clone(), o, (end - o) as u32).await {
-                            Ok(d) => {
-                                if d.data.is_empty() {
-                                    break;
-                                }
-                                o += d.data.len() as u64;
-                                data.extend_from_slice(&d.data);
-                            }
-                            Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => break,
-                            Err(e) => return Err(anyhow!("read remote: {e}")),
-                        }
-                    }
-                    Ok::<(u64, Vec<u8>), anyhow::Error>((off, data))
-                });
+                inflight.push_back(read_download_block(raw, &fhandle, off, want));
             }
             if inflight.is_empty() {
                 break;
             }
             match inflight.next().await {
-                Some(Ok((off, data))) => {
-                    if !data.is_empty() {
-                        if let Err(e) = local_file.seek(std::io::SeekFrom::Start(off)).await {
-                            err = Some(anyhow!("seek local: {e}"));
-                        } else if let Err(e) = local_file.write_all(&data).await {
-                            err = Some(anyhow!("write local: {e}"));
-                        } else {
-                            done += data.len() as u64;
-                        }
+                Some(Ok(data)) if err.is_none() && !cancelled => {
+                    if let Err(e) = local_file.write_all(&data).await {
+                        err = Some(anyhow!("write local: {e}"));
+                    } else {
+                        done += data.len() as u64;
                     }
                     pacer.pace(data.len() as u64, cancel).await;
                     if last.elapsed() >= Duration::from_millis(150) {
@@ -6959,8 +6954,8 @@ async fn download_impl(
                         emit_transfer(events, id, name, false, done, total, 0, "");
                     }
                 }
-                Some(Err(e)) => err = Some(e),
-                None => {}
+                Some(Err(e)) if err.is_none() && !cancelled => err = Some(e),
+                _ => {}
             }
             if (cancelled || err.is_some()) && inflight.is_empty() {
                 break;
@@ -7001,15 +6996,31 @@ async fn download_impl(
     }
 
     let _ = raw.close(fhandle).await;
+    // Tokio may still have the last write in flight. Finish it before releasing
+    // the lock so an immediate retry sees the complete prefix.
+    local_file.flush().await.context("flush local file")?;
+    cancelled |= cancel.load(Ordering::Relaxed);
+    if partial.is_some() && err.is_none() && !cancelled {
+        let current = raw.stat(remote).await.context("check download source")?.attrs;
+        cancelled |= cancel.load(Ordering::Relaxed);
+        anyhow::ensure!(
+            current.size == Some(total) && current.mtime == mtime,
+            "remote file changed during download"
+        );
+    }
 
     if let Some(e) = err {
         drop(local_file);
-        let _ = tokio::fs::remove_file(local).await;
+        if partial.is_none() {
+            let _ = tokio::fs::remove_file(local).await;
+        }
         return Err(e);
     }
     if cancelled {
         drop(local_file);
-        let _ = tokio::fs::remove_file(local).await;
+        if partial.is_none() {
+            let _ = tokio::fs::remove_file(local).await;
+        }
         emit_transfer(
             events,
             id,
@@ -7022,12 +7033,19 @@ async fn download_impl(
         );
         return Ok(false);
     }
-    local_file.flush().await.context("flush local file")?;
+    if let Some(path) = partial {
+        tokio::fs::rename(path, local)
+            .await
+            .context("finish resumed download")?;
+    }
     if preserve_mtime {
-        if let Some(secs) = remote_mtime {
+        if let Some(secs) = mtime {
             drop(local_file);
             let when =
                 std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64);
+            // Set the finished target, not a sidecar: this runs after the
+            // rename above, so a resumed download lands its remote mtime on
+            // the name the user sees.
             // `set_modified` is a blocking syscall; run it off the async
             // worker so a slow filesystem can't stall other transfers.
             let path = local.to_string();
@@ -7042,6 +7060,10 @@ async fn download_impl(
     emit_transfer(events, id, name, false, done, total.max(done), 1, "");
     Ok(true)
 }
+
+#[cfg(test)]
+#[path = "resume_tests.rs"]
+mod resume_tests;
 
 /// One file-sized unit of a pre-enumerated folder transfer. Every job gets a
 /// transfer-panel row ("Queued") before any bytes move, so the panel shows the
@@ -7086,7 +7108,7 @@ impl BatchOutcome {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BatchKind {
     Upload,
-    Download,
+    Download { resume: bool },
 }
 
 /// Register every job for cancellation and reveal the whole queue in the
@@ -7185,7 +7207,7 @@ async fn run_transfer_batch(
                     .await
                 }
                 (
-                    BatchKind::Download,
+                    BatchKind::Download { resume },
                     TransferSource::Download {
                         remote,
                         local,
@@ -7204,6 +7226,7 @@ async fn run_transfer_batch(
                         preserve_mtime,
                         *fail_if_exists,
                         true,
+                        resume,
                     )
                     .await
                 }
@@ -7339,6 +7362,7 @@ async fn download_dir(
     cancels: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     rate_kbps: u32,
     preserve_mtime: bool,
+    resume: bool,
 ) -> Result<BatchOutcome> {
     let root_name = sanitize_filename(&base_name(remote_root));
     let root_local = format!("{}/{}", local_parent.trim_end_matches('/'), root_name);
@@ -7350,7 +7374,7 @@ async fn download_dir(
         events,
         handle,
         sftp,
-        BatchKind::Download,
+        BatchKind::Download { resume },
         rate_kbps,
         preserve_mtime,
     )
@@ -7731,6 +7755,7 @@ struct SftpClientHandler {
 /// The SFTP connection plus how its SFTP channels are opened (#438). Derefs to
 /// the SSH handle, so helpers that only run plain commands take it as is.
 struct SftpLink {
+    source: String,
     handle: client::Handle<SftpClientHandler>,
     elevation: Elevation,
     /// One permit per transfer that may run at once (#554); see
@@ -7747,8 +7772,9 @@ struct SftpLink {
 const MAX_PARALLEL_TRANSFERS: usize = 4;
 
 impl SftpLink {
-    fn new(handle: client::Handle<SftpClientHandler>, elevation: Elevation) -> Self {
+    fn new(handle: client::Handle<SftpClientHandler>, elevation: Elevation, source: String) -> Self {
         Self {
+            source,
             handle,
             elevation,
             transfer_slots: Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_TRANSFERS)),

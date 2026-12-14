@@ -68,7 +68,8 @@ pub(crate) struct Client {
     pub(crate) target: String,
 }
 
-/// Start the system remote desktop client for `session`.
+/// Start the system remote desktop client for `session` (`mstsc` on Windows,
+/// FreeRDP on Linux/macOS).
 ///
 /// The caller owns the returned child: it is expected to wait for it (so the
 /// tab knows when the window closed) and to kill it when the tab goes away.
@@ -1449,5 +1450,25 @@ mod tests {
             Ok(())
         );
         assert!(credman::delete_domain_password(&target));
+    }
+
+    #[test]
+    fn rdp_use_system_client_defaults_false_and_round_trips() {
+        let legacy: Session = serde_json::from_str(
+            r#"{"id":"rdp-1","name":"Win","host":"10.0.0.1","port":3389,"user":"admin","kind":"rdp"}"#,
+        )
+        .unwrap();
+        assert!(!legacy.rdp_use_system_client);
+
+        let mut session = Session::new_empty();
+        session.name = "Win".into();
+        session.host = "10.0.0.1".into();
+        session.port = 3389;
+        session.user = "admin".into();
+        session.kind = crate::config::SessionKind::Rdp;
+        session.rdp_use_system_client = true;
+        let json = serde_json::to_string(&session).unwrap();
+        let loaded: Session = serde_json::from_str(&json).unwrap();
+        assert!(loaded.rdp_use_system_client);
     }
 }

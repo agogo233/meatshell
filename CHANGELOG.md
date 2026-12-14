@@ -71,6 +71,18 @@ All notable changes are documented here. 本文件记录所有重要变更。
 - **修复远程程序开启鼠标上报后右键、中键不会转发的问题（#603）。** 远程 TUI 开启鼠标上报（`?1000` / `?1002` / `?1003`）时，之前只有左键会转发：右键总是弹出 MeatShell 自己的菜单（或按设置执行右键复制 / 粘贴），中键总是执行粘贴，所以 Herdr 等程序收不到右键。现在右键和中键的按下、松开都会按程序要求的编码发给远程，按住右键 / 中键拖动也会报告实际按住的键（`34` / `33`）。需要本地菜单时按 Shift+右键，与 xterm 一致；程序未开启鼠标上报时行为不变。
 - **Fix right and middle clicks never reaching programs that track the mouse (#603).** With mouse reporting on (`?1000` / `?1002` / `?1003`) only the left button was forwarded: a right-click always opened MeatShell's own menu (or the opt-in right-click copy / paste) and a middle-click always pasted, so Herdr and similar TUIs never saw a right-click. Right and middle presses and releases now go to the remote in the encoding it asked for, and a right / middle drag reports the button actually held (`34` / `33`). Shift+right-click still opens the local menu, as in xterm; nothing changes when the program has not turned mouse reporting on.
 
+- **远程桌面可以共享本地文件夹和剪贴板了（macOS / Linux）。** 会话目录里的文件会被拷进本机的共享文件夹，远端把该文件夹当一个磁盘来用：把文件拖进桌面画面就落到共享盘（画面上会提示落点），剪贴板则经 CLIPRDR 通道与远端双向同步。Windows 上这两条通道暂不注册，行为不变。桌面改尺寸期间输入不再丢失：分辨率切换中按下的键点先攒着，切换完成再补发；切换停滞超过 5 秒给出警告，20 秒仍不结束则主动断开，让卡片给出重连。
+- **The remote desktop can now share a local folder and the clipboard (macOS / Linux).** Files dropped onto the desktop picture are copied into the session's share folder, which the far side reads as a disk (the picture says where they landed), and the clipboard stays in sync with the remote's over CLIPRDR. On Windows the two channels are not registered, so nothing changes. While the desktop's size is switching, input is no longer lost: keys and clicks made mid-resize are held and delivered once the switch settles; a switch that has not finished in 5 s warns, and one past 20 s ends the session so the card can offer a reconnect.
+
+- **RDP 会话可以按会话选择系统客户端（#636）。** 会话编辑窗口新增「使用系统 RDP 客户端」选项：勾选后打开会话直接启动 mstsc / FreeRDP 而不用内置标签页；卡片上「在系统客户端中打开」的逃生按钮保留，运行中可随时切换。
+- **RDP sessions can opt into the system client per session (#636).** The session editor gained a "use system RDP client" option: ticked, opening the session launches mstsc / FreeRDP directly instead of the built-in tab; the card's "open in system client" button stays, so a running desktop can still switch over.
+
+- **SFTP 下载支持断点续传。** 设置 → 界面 新增「SFTP 断点续传」开关（默认关闭）：开启后，中断或取消的下载会保留 `.filepart` 临时文件；再次把同名文件下载到同一目录时，先校验已有前缀（尾部逐字节比对，不一致整段重下）再续传，成功后临时文件改名为目标文件。
+- **SFTP downloads can resume where they left off.** Settings → Interface gained an "SFTP resume downloads" switch (off by default): with it on, an interrupted or cancelled download keeps its `.filepart` file; downloading the same name into the same folder again verifies the existing prefix (tail compared byte for byte, a mismatch restarts from scratch) before continuing, and the temp file is renamed to the target on success.
+
+- **SSH 登录探测不再被横幅或慢通道吞掉（#606）。** 判断远端 shell 是否支持提示符设置的探测现在把 stdout / stderr 分开、带缓冲地扫描，且只认完整回复（回显命令本身不会误触发）；探测通道一直读到关闭或既有截止时间为止，超时不再误判，已确认的 shell 保持有效。
+- **SSH login probes survive banners and slow channels (#606).** The probe that decides whether the remote shell supports prompt setup now scans stdout and stderr separately with bounded buffers and only a complete reply counts (an echoed command cannot trigger it); the probe channel is drained until close or the existing deadline, a timeout no longer mis-detects, and a confirmed shell stays confirmed.
+
 ## [0.8.7] - 2026-12-07
 
 - **液态铬的斜向高光会流动了。** 之前那是一整块固定的 104° 反光：静态渐变虽然贴近设计稿，但"液态"材质不动就只剩平涂感。现在高光画在一块比窗口宽 480px 的金属板上，板子在 16 秒内左右往复滑动，斜向阴影随之缓慢漂移。代价做了控制：不用逐帧 `animate`（那会让软件渲染整窗每秒重绘 60 次），而是以 160ms 一步（约 6 fps）推进，窗口失焦即停（#499 同一套空闲守卫），全屏终端里不绘制。
