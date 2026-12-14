@@ -2495,6 +2495,8 @@ mod tests {
         let base = Config {
             host: "host".into(),
             port: 3389,
+            share: None,
+            clipboard: None,
             user: "user".into(),
             domain: String::new(),
             password: "password".into(),
@@ -2518,6 +2520,8 @@ mod tests {
         let base = Config {
             host: "host".into(),
             port: 3389,
+            share: None,
+            clipboard: None,
             user: "user".into(),
             domain: String::new(),
             password: "password".into(),

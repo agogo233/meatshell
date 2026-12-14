@@ -6288,6 +6288,65 @@ async fn stage_remote_for_copy(
     Ok((local_path, cleanup_root))
 }
 
+
+async fn stage_remote_for_scp_copy(
+    handle: &SftpLink,
+    remote: &str,
+    events: &UnboundedSender<SessionEvent>,
+    rate_kbps: u32,
+    preserve_mtime: bool,
+) -> Result<(PathBuf, PathBuf)> {
+    let cleanup_root =
+        std::env::temp_dir().join(format!("meatshell-remote-copy-{}", Uuid::new_v4()));
+    tokio::fs::create_dir_all(&cleanup_root)
+        .await
+        .with_context(|| format!("failed to create temp dir {}", cleanup_root.display()))?;
+
+    let name = sanitize_filename(&base_name(remote));
+    let local_path = cleanup_root.join(&name);
+    let local_parent = cleanup_root.to_string_lossy().to_string();
+    let no_cancel = Arc::new(AtomicBool::new(false));
+    let id = Uuid::new_v4().to_string();
+    if scp_remote_is_dir(&handle.handle, remote).await {
+        tokio::fs::create_dir_all(&local_path)
+            .await
+            .with_context(|| format!("failed to create temp dir {}", local_path.display()))?;
+        let empty = scp_list_dir(handle, remote)
+            .await
+            .map(|entries| entries.is_empty())
+            .unwrap_or(false);
+        if !empty {
+            scp_download_dir(
+                &handle.handle,
+                remote,
+                &local_parent,
+                events,
+                rate_kbps,
+                preserve_mtime,
+                &no_cancel,
+            )
+            .await?;
+        }
+    } else {
+        let local = local_path.to_string_lossy().to_string();
+        scp_download_single(
+            &handle.handle,
+            remote,
+            &local,
+            &name,
+            &id,
+            events,
+            &no_cancel,
+            rate_kbps,
+            preserve_mtime,
+            false,
+        )
+        .await?;
+    }
+
+    Ok((local_path, cleanup_root))
+}
+
 /// A friendlier message for a failed directory listing, calling out the common
 /// permission-denied case explicitly rather than dumping the raw error (#112).
 fn list_error_msg(path: &str, e: &impl std::fmt::Display) -> String {
