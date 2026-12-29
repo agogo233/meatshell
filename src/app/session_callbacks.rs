@@ -1942,7 +1942,7 @@ pub(crate) fn wire_session_callbacks(
             {
                 return;
             }
-            let session = if id.starts_with("system:")
+            let mut session = if id.starts_with("system:")
                 || id.starts_with(super::agents::AGENT_ID_PREFIX)
             {
                 // Built-in system shells (incl. the detected pwsh / Git Bash /

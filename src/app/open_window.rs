@@ -3525,7 +3525,7 @@ pub(crate) fn open_window(
                                     } else if let Some(preferred) =
                                         ev_pending_window_size_restore.get()
                                     {
-                                        if let Some(target) = clamp_window_size_to_monitor(
+                                        if let Some((target, _)) = clamp_window_size_to_monitor(
                                             &win.window(),
                                             Some(preferred),
                                         ) {
@@ -3650,7 +3650,7 @@ pub(crate) fn open_window(
                                     let scale = win.window().scale_factor().max(0.01);
                                     let actual =
                                         (size.width as f32 / scale, size.height as f32 / scale);
-                                    if let Some(target) =
+                                    if let Some((target, _)) =
                                         clamp_window_size_to_monitor(&win.window(), Some(preferred))
                                     {
                                         tracing::info!(

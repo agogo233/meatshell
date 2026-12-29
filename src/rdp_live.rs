@@ -301,13 +301,19 @@ pub(crate) fn connect(
     let (input, requests) = mpsc::channel();
     let meter = Arc::new(Meter::default());
     let worker_meter = meter.clone();
+    // The callback is shared between the session thread and the spawn-failure
+    // path below, so it goes through an `Arc` instead of being moved away.
+    let on_event: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(on_event);
     // A failed spawn must not take the process down (release builds
     // panic=abort): report it through the normal event path so the tab shows
     // a failed state and the user can reconnect, exactly like a session that
     // died on the wire.
     if let Err(error) = std::thread::Builder::new()
         .name("rdp-session".to_string())
-        .spawn(move || run(config, &frame, requests, &on_event, &worker_meter))
+        .spawn({
+            let on_event = on_event.clone();
+            move || run(config, &frame, requests, &*on_event, &worker_meter)
+        })
     {
         on_event(Event::Failed(format!(
             "cannot start the session thread: {error}"
