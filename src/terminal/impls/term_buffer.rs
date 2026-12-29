@@ -1764,6 +1764,8 @@ mod reflow_job_tests {
         live.bump_reflow_gen(); // a newer resize settled while the job ran
         assert_ne!(live.reflow_gen, job_gen, "stale job must be dropped");
         assert_eq!(live.reflow_gen, job_gen + 1);
+    }
+}
 mod focus_reporting_tests {
     use super::focus_reporting_mode;
 
