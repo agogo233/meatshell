@@ -1734,6 +1734,7 @@ pub(crate) fn open_window(
     listen_for_config_changes(&ctx, &sessions_model);
     wire_wsl_profiles(&ctx, &sessions_model);
     wire_webdav_download(&ctx, &sessions_model, &bundle_mailbox);
+    super::backup::wire_backup(&ctx);
 
     let tabs_model: Rc<VecModel<TabInfo>> = Rc::new(VecModel::default());
     tabs_model.push(TabInfo {
@@ -3011,6 +3012,7 @@ pub(crate) fn open_window(
         splitters_model.clone(),
         handles.clone(),
         bufs.clone(),
+        tab_statuses.clone(),
         render_gates.clone(),
         sftp_handles.clone(),
         sftp_last_cwd.clone(),
@@ -3052,7 +3054,7 @@ pub(crate) fn open_window(
     // send/stream callbacks, which push into it via downcast.
     window.set_ai_messages(ModelRc::from(Rc::new(VecModel::<AiMessage>::default())));
     wire_ai_callbacks(&window, &store, &bufs, &tab_statuses);
-    let connect_ctx = ConnectCtx {
+    let connect_ctx = Rc::new(ConnectCtx {
         weak: window.as_weak(),
         editor: editor_win.as_weak(),
         window_id,
@@ -3069,7 +3071,8 @@ pub(crate) fn open_window(
         sftp_follow_cd: sftp_follow_cd.clone(),
         store: store.clone(),
         tab_routes: core.tab_routes.clone(),
-    };
+    });
+    wire_serial_tab_actions(&window, connect_ctx.clone());
     wire_key_input(
         &window,
         handles.clone(),
@@ -4045,6 +4048,15 @@ pub(crate) fn open_window(
                 }
             }
         });
+    }
+
+    // Seed the explicit logical size *before* `window.show()` creates the
+    // native surface so winit/Wayland builds the initial surface at the saved
+    // dimensions instead of `preferred-width`/`preferred-height` (1440×900).
+    if let Some((ww, wh)) = pending_window_size_restore.get() {
+        window
+            .window()
+            .set_size(slint::LogicalSize::new(ww.max(720.0), wh.max(420.0)));
     }
 
     // The old entry point was window.run(), which shows the window before

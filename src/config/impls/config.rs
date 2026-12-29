@@ -47,6 +47,9 @@ use super::structs::*;
 
 #[path = "import.rs"]
 mod import;
+#[path = "backup.rs"]
+mod backup;
+pub(crate) use backup::*;
 
 // ── Data directory resolution (portable-first, #141) ──────────────────────────
 //
@@ -432,10 +435,13 @@ fn normalize_hex_color(value: &str) -> Option<String> {
     Some(format!("#{}", digits.to_ascii_uppercase()))
 }
 
+/// How many working folders per agent launcher are kept for the picker.
+const AGENT_DIRECTORY_HISTORY: usize = 8;
+
 /// A brand-new config (no file yet, or the old one was corrupt). Seeds the
 /// new-user default layout (#new-user-defaults): ms wallpaper, welcome page as
-/// a left sidebar, resource panel docked right, 15% wallpaper transparency,
-/// and marks the migration done so it isn't re-applied.
+/// a left sidebar, resource panel docked right, 60% wallpaper transparency, and
+/// marks the migration done so it isn't re-applied.
 fn fresh_config() -> ConfigFile {
     // Deserialize `{}` rather than `ConfigFile::default()`: the derived
     // Default ignores the `#[serde(default = "default_true")]` markers and
@@ -492,12 +498,23 @@ fn migrate_defaults(cfg: &mut ConfigFile) -> bool {
     {
         cfg.wallpaper_overlay = DEFAULT_WALLPAPER_OVERLAY;
     }
-    // rev 3: reduce the default transparency from 38% to 15%. Only advance
-    // users still on the previous default; preserve every custom slider value.
+    // rev 3: users still on the very first default move to the current one;
+    // every custom slider value is preserved.
     if cfg.defaults_rev < 3
         && (cfg.wallpaper_overlay - PREVIOUS_DEFAULT_WALLPAPER_OVERLAY).abs() < 0.005
     {
         cfg.wallpaper_overlay = DEFAULT_WALLPAPER_OVERLAY;
+    }
+    // rev 4: the separate "backdrop layer opacity" slider was the one that
+    // actually changed how strongly the wallpaper showed, so carry its value
+    // into the single wallpaper-transparency setting (which now drives every
+    // window/page) and retire the field.
+    if cfg.defaults_rev < 4 {
+        cfg.wallpaper_overlay = cfg
+            .wallpaper_gap_dim
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or(DEFAULT_WALLPAPER_OVERLAY);
+        cfg.wallpaper_gap_dim = None;
     }
     cfg.defaults_rev = DEFAULTS_REV;
     true
@@ -581,13 +598,21 @@ pub(crate) fn is_reserved_session_group(name: &str) -> bool {
 pub(crate) const GROUP_SEPARATOR: char = '/';
 
 /// Canonical form of a group path: segments trimmed, empty ones dropped
-/// (" a // b " → "a/b").
+/// (" a // b " → "a/b"). Zero-width padding is trimmed too, so an imported
+/// name such as "\u{200b}" becomes empty and is filtered out instead of
+/// rendering as a nameless folder row (#647).
 pub(crate) fn normalize_group_path(raw: &str) -> String {
     raw.split(GROUP_SEPARATOR)
-        .map(str::trim)
+        .map(|segment| segment.trim_matches(is_group_padding))
         .filter(|segment| !segment.is_empty())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// Whitespace plus the invisible characters external exports pad names with:
+/// zero-width space/joiners, word joiner, the bidi marks and the BOM.
+fn is_group_padding(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}')
 }
 
 /// "a/b/c" → Some("a/b"); a top-level folder has no parent.
@@ -620,20 +645,38 @@ pub(crate) fn group_ancestors(path: &str) -> impl Iterator<Item = &str> {
 
 /// Tree order: compare segment by segment, case-insensitively, so a folder
 /// always sorts directly above its own subfolders ("a" < "a/b" < "a-x").
-fn group_sort_key(path: &str) -> Vec<String> {
-    path.split(GROUP_SEPARATOR).map(str::to_lowercase).collect()
+///
+/// A folder the user moved by hand (#654) ranks by its place in the saved order
+/// at its own level; the rest follow alphabetically.
+fn group_sort_key(
+    path: &str,
+    ranks: &std::collections::HashMap<&str, usize>,
+) -> Vec<(usize, String)> {
+    let mut end = 0;
+    path.split(GROUP_SEPARATOR)
+        .map(|segment| {
+            end += segment.len();
+            let rank = ranks.get(&path[..end]).copied().unwrap_or(usize::MAX);
+            end += GROUP_SEPARATOR.len_utf8();
+            (rank, segment.to_lowercase())
+        })
+        .collect()
 }
 
 /// Named display groups: explicit folders ∪ the groups sessions are filed
 /// under, with reserved names and ungrouped excluded, de-duplicated and
-/// sorted case-insensitively. The single source of truth for group display
+/// sorted by the user's own `order`, then case-insensitively. The single source of truth for group display
 /// order — shared by the welcome list, drag-reorder target finding and the
 /// group dropdown; if these ever drift, drop targets and rendered rows
 /// disagree (#41).
 ///
 /// Nested paths (#590) bring their ancestors along — "a/b" alone lists "a"
 /// then "a/b" — and the order is tree order (see `group_sort_key`).
-pub(crate) fn named_display_groups(explicit: &[String], sessions: &[Session]) -> Vec<String> {
+pub(crate) fn named_display_groups(
+    explicit: &[String],
+    sessions: &[Session],
+    order: &[String],
+) -> Vec<String> {
     let leaves = explicit.iter().cloned().chain(
         sessions
             .iter()
@@ -648,7 +691,8 @@ pub(crate) fn named_display_groups(explicit: &[String], sessions: &[Session]) ->
         named.extend(group_ancestors(&group).map(str::to_string));
         named.push(group);
     }
-    named.sort_by(|a, b| group_sort_key(a).cmp(&group_sort_key(b)).then_with(|| a.cmp(b)));
+    let ranks = order.iter().enumerate().map(|(i, g)| (g.as_str(), i)).collect();
+    named.sort_by_cached_key(|group| (group_sort_key(group, &ranks), group.clone()));
     named.dedup();
     named
 }
@@ -675,6 +719,9 @@ fn normalize_session_group_paths(cfg: &mut ConfigFile) -> bool {
         for group in groups.iter_mut() {
             fix(group);
         }
+    }
+    for group in &mut cfg.session_group_order {
+        fix(group);
     }
     let colors = std::mem::take(&mut cfg.session_group_colors);
     for (group, color) in colors {
@@ -1157,7 +1204,7 @@ impl ConfigStore {
 
         // Cross-group hop. Display order: "default" first (only when ungrouped
         // sessions exist), then named groups — explicit folders ∪ sessions'
-        // groups — alphabetically. Collapsed groups are skipped: their rows
+        // groups — in display order. Collapsed groups are skipped: their rows
         // are hidden, so a card must never land inside one.
         let Some(collapsed_groups) = self.cache.collapsed_session_groups.clone() else {
             // Mirrors build_session_rows: no collapse list = everything
@@ -1183,6 +1230,7 @@ impl ConfigStore {
         display.extend(named_display_groups(
             &self.cache.groups,
             &self.cache.sessions,
+            &self.cache.session_group_order,
         ));
 
         let Some(pos) = display.iter().position(|g| g == &group) else {
@@ -2174,6 +2222,61 @@ impl ConfigStore {
         self.cache.agent_directory = dir.trim().to_string();
     }
 
+    /// Working folders picked for one agent launcher, newest first.
+    pub fn agent_directories(&self, id: &str) -> &[String] {
+        self.cache
+            .agent_directories
+            .get(id)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// Remember `dir` as the agent's latest working folder: newest first, no
+    /// duplicates, and only the most recent [`AGENT_DIRECTORY_HISTORY`] kept so
+    /// the picker stays short.
+    pub fn record_agent_directory(&mut self, id: &str, dir: &str) {
+        let dir = dir.trim();
+        if dir.is_empty() {
+            return;
+        }
+        let list = self
+            .cache
+            .agent_directories
+            .entry(id.to_string())
+            .or_default();
+        list.retain(|entry| entry != dir);
+        list.insert(0, dir.to_string());
+        list.truncate(AGENT_DIRECTORY_HISTORY);
+    }
+
+    /// Every agent's recorded folders (agent id → newest-first folders). Used
+    /// by Settings › AI agents so the modal's records can be seen and managed
+    /// there too (#616 follow-up).
+    pub fn agent_folder_records(&self) -> Vec<(String, Vec<String>)> {
+        self.cache
+            .agent_directories
+            .iter()
+            .filter(|(_, dirs)| !dirs.is_empty())
+            .map(|(id, dirs)| (id.clone(), dirs.clone()))
+            .collect()
+    }
+
+    /// Drop one recorded folder for `id`; an empty list removes the agent's
+    /// record entirely.
+    pub fn remove_agent_directory(&mut self, id: &str, dir: &str) {
+        if let Some(list) = self.cache.agent_directories.get_mut(id) {
+            list.retain(|entry| entry != dir);
+            if list.is_empty() {
+                self.cache.agent_directories.remove(id);
+            }
+        }
+    }
+
+    /// Drop every recorded folder for `id`.
+    pub fn clear_agent_directories(&mut self, id: &str) {
+        self.cache.agent_directories.remove(id);
+    }
+
     /// Add a user-defined agent launcher (#427). Returns false (and adds
     /// nothing) when the name or command is blank.
     pub fn add_custom_agent(&mut self, name: &str, command: &str, directory: &str) -> bool {
@@ -2217,6 +2320,66 @@ impl ConfigStore {
 
     pub fn remove_custom_shell(&mut self, id: &str) {
         self.cache.custom_shells.retain(|shell| shell.id != id);
+    }
+
+    /// Edit a user-defined shell (#612). Same rules as adding one: false (and
+    /// nothing changed) for a blank name or program, or an unknown id.
+    pub fn update_custom_shell(
+        &mut self,
+        id: &str,
+        name: &str,
+        program: &str,
+        args: &str,
+        directory: &str,
+    ) -> bool {
+        let (name, program) = (name.trim(), program.trim().trim_matches('"'));
+        if name.is_empty() || program.is_empty() {
+            return false;
+        }
+        let Some(shell) = self.cache.custom_shells.iter_mut().find(|s| s.id == id) else {
+            return false;
+        };
+        shell.name = name.to_string();
+        shell.program = program.to_string();
+        shell.args = args.trim().to_string();
+        shell.directory = directory.trim().to_string();
+        true
+    }
+
+    /// Edit a user-defined agent (#612); false for a blank name or command, or
+    /// an unknown id.
+    pub fn update_custom_agent(&mut self, id: &str, name: &str, command: &str, directory: &str) -> bool {
+        let (name, command) = (name.trim(), command.trim());
+        if name.is_empty() || command.is_empty() {
+            return false;
+        }
+        let Some(agent) = self.cache.custom_agents.iter_mut().find(|a| a.id == id) else {
+            return false;
+        };
+        agent.name = name.to_string();
+        agent.command = command.to_string();
+        agent.directory = directory.trim().to_string();
+        true
+    }
+
+    /// The user's change to a built-in or detected launcher (#612), if any.
+    pub fn launcher_override(&self, id: &str) -> Option<&LauncherOverride> {
+        self.cache.launcher_overrides.get(id)
+    }
+
+    /// Store `change` for launcher `id`; an empty change restores the original.
+    pub fn set_launcher_override(&mut self, id: &str, change: LauncherOverride) {
+        if change.is_empty() {
+            self.cache.launcher_overrides.remove(id);
+        } else {
+            self.cache.launcher_overrides.insert(id.to_string(), change);
+        }
+    }
+
+    /// Forget every change to launchers whose id starts with `prefix`
+    /// (`system:` or `agent:`): Settings' "Re-scan & reset" (#612).
+    pub fn clear_launcher_overrides(&mut self, prefix: &str) {
+        self.cache.launcher_overrides.retain(|id, _| !id.starts_with(prefix));
     }
 
     pub fn quick_panel_open(&self) -> bool {
@@ -2506,17 +2669,14 @@ impl ConfigStore {
     pub fn audit_log_path(&self) -> PathBuf {
         self.path.with_file_name("mcp-audit.jsonl")
     }
+    /// Background opacity shared by every page/window over a wallpaper. The
+    /// settings slider shows it as transparency (0 = wallpaper fully visible,
+    /// 1 = fully covered).
     pub fn wallpaper_overlay(&self) -> f32 {
-        let a = self.cache.wallpaper_overlay;
-        // Floor lowered 0.40 -> 0.30 so more see-through panels are reachable.
-        if a <= 0.0 {
-            DEFAULT_WALLPAPER_OVERLAY
-        } else {
-            a.clamp(0.30, 1.0)
-        }
+        self.cache.wallpaper_overlay.clamp(0.0, 1.0)
     }
     pub fn set_wallpaper_overlay(&mut self, v: f32) {
-        self.cache.wallpaper_overlay = v.clamp(0.30, 1.0);
+        self.cache.wallpaper_overlay = v.clamp(0.0, 1.0);
     }
     /// Panel opacity a wallpaper display mode starts from: transparency 20%
     /// for "transparency", 60% for frosted glass.
@@ -2535,12 +2695,12 @@ impl ConfigStore {
     pub fn set_flat_panels(&mut self, flat: bool) {
         self.cache.flat_panels = flat;
     }
-    /// Backdrop layer opacity in transparency mode (0.0–0.8, default 0.4).
-    pub fn wallpaper_gap_dim(&self) -> f32 {
-        self.cache.wallpaper_gap_dim.unwrap_or(0.4).clamp(0.0, 0.8)
+    /// Keep dialogs, menus, dropdowns and editors opaque over a wallpaper.
+    pub fn opaque_popups(&self) -> bool {
+        self.cache.opaque_popups
     }
-    pub fn set_wallpaper_gap_dim(&mut self, v: f32) {
-        self.cache.wallpaper_gap_dim = Some(v.clamp(0.0, 0.8));
+    pub fn set_opaque_popups(&mut self, on: bool) {
+        self.cache.opaque_popups = on;
     }
     /// Colour theme preset id; "" = the default MeatShell palette.
     pub fn color_theme(&self) -> &str {
@@ -3181,7 +3341,7 @@ impl ConfigStore {
                 groups.push("default".to_string());
             }
             // Every displayed folder, implicit parents of nested ones included.
-            groups.extend(named_display_groups(&self.cache.groups, &self.cache.sessions));
+            groups.extend(named_display_groups(&self.cache.groups, &self.cache.sessions, &[]));
             groups.sort();
             groups.dedup();
             self.cache.collapsed_session_groups = Some(groups);
@@ -3208,7 +3368,7 @@ impl ConfigStore {
         if target.is_empty() {
             return false;
         }
-        named_display_groups(&self.cache.groups, &self.cache.sessions)
+        named_display_groups(&self.cache.groups, &self.cache.sessions, &[])
             .iter()
             .any(|group| group.eq_ignore_ascii_case(&target))
     }
@@ -3242,6 +3402,9 @@ impl ConfigStore {
         self.cache
             .session_group_colors
             .retain(|group, _| !group_in_subtree(group, name));
+        self.cache
+            .session_group_order
+            .retain(|group| !group_in_subtree(group, name));
         for s in &mut self.cache.sessions {
             if group_in_subtree(&s.group, name) {
                 s.group.clear();
@@ -3283,6 +3446,9 @@ impl ConfigStore {
             groups.sort();
             groups.dedup();
         }
+        for group in &mut self.cache.session_group_order {
+            remap(group);
+        }
         // The folder keeps its colour under the new name (#561), and so does
         // every subfolder.
         let colors = std::mem::take(&mut self.cache.session_group_colors);
@@ -3292,6 +3458,36 @@ impl ConfigStore {
         }
         self.cache.groups.sort();
         self.cache.groups.dedup();
+    }
+
+    /// Folders moved by hand, in display order (#654).
+    pub fn session_group_order(&self) -> &[String] {
+        &self.cache.session_group_order
+    }
+
+    /// Move a folder one place up (`dir < 0`) or down among the folders of the
+    /// same parent; its subfolders come along. Returns whether it moved.
+    pub fn move_session_group(&mut self, name: &str, dir: isize) -> bool {
+        let mut siblings = named_display_groups(
+            &self.cache.groups,
+            &self.cache.sessions,
+            &self.cache.session_group_order,
+        );
+        siblings.retain(|group| group_parent(group) == group_parent(name));
+        let Some(from) = siblings.iter().position(|group| group == name) else {
+            return false;
+        };
+        let to = if dir < 0 { from.checked_sub(1) } else { Some(from + 1) };
+        let Some(to) = to.filter(|&to| to < siblings.len()) else {
+            return false;
+        };
+        siblings.swap(from, to);
+        // Pin the whole level, so the neighbours keep the places they had.
+        self.cache
+            .session_group_order
+            .retain(|group| !siblings.contains(group));
+        self.cache.session_group_order.extend(siblings);
+        true
     }
 
     // ── Quick Connect label colours (#561) ────────────────────────────────
@@ -3858,7 +4054,7 @@ mod tests {
         s.group = "a/b".into();
         let explicit = vec!["b".to_string(), "a-x".to_string(), "A/c/d".to_string()];
         assert_eq!(
-            named_display_groups(&explicit, &[s]),
+            named_display_groups(&explicit, &[s], &[]),
             ["A", "a", "a/b", "A/c", "A/c/d", "a-x", "b"]
         );
     }
@@ -3912,6 +4108,40 @@ mod tests {
         assert!(normalize_session_group_paths(&mut cfg));
         assert_eq!(cfg.groups, ["x/y"]);
         assert_eq!(cfg.collapsed_session_groups.unwrap(), ["x/y"]);
+    }
+
+    #[test]
+    fn issue_654_folders_move_among_their_siblings_and_keep_the_order() {
+        let mut store = temp_store();
+        store.cache = serde_json::from_str("{}").unwrap();
+        store.cache.groups = ["a", "b", "b/x", "b/y", "b/z", "c"].map(String::from).to_vec();
+        let shown = |store: &ConfigStore| {
+            named_display_groups(store.groups(), store.sessions(), store.session_group_order())
+        };
+
+        assert!(store.move_session_group("b/z", -1));
+        assert_eq!(shown(&store), ["a", "b", "b/x", "b/z", "b/y", "c"]);
+        // A folder takes its subfolders along, and never leaves its parent.
+        assert!(store.move_session_group("b", -1));
+        assert_eq!(shown(&store), ["b", "b/x", "b/z", "b/y", "a", "c"]);
+        assert!(!store.move_session_group("b", -1));
+        assert!(!store.move_session_group("b/y", 1));
+        assert!(!store.move_session_group("missing", 1));
+
+        // New folders go last; a rename keeps its place, a delete frees it.
+        store.add_group("b/a".into());
+        store.rename_group("b", "q".into());
+        assert_eq!(shown(&store), ["q", "q/x", "q/z", "q/y", "q/a", "a", "c"]);
+        store.remove_group("q");
+        assert_eq!(store.session_group_order(), ["a", "c"]);
+    }
+
+    #[test]
+    fn issue_647_invisible_folder_names_are_dropped() {
+        assert_eq!(normalize_group_path("\u{200b}"), "");
+        assert_eq!(normalize_group_path("\u{feff} \u{200c}"), "");
+        assert_eq!(normalize_group_path(" 公司\u{200b} "), "公司");
+        assert_eq!(normalize_group_path("a\u{200b}/ b "), "a/b");
     }
 
     #[test]
@@ -4517,12 +4747,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// The folder picker's history: per agent, newest first, no duplicates,
+    /// bounded, and written to disk for the next launch.
+    #[test]
+    fn agent_folders_are_remembered_per_agent_and_persisted() {
+        let mut store = temp_store();
+        store.cache = serde_json::from_str("{}").unwrap();
+        assert!(store.agent_directories("agent:claude").is_empty());
+
+        store.record_agent_directory("agent:claude", "/w/one");
+        store.record_agent_directory("agent:claude", "/w/two");
+        // Picking an old folder again moves it to the front, no duplicate.
+        store.record_agent_directory("agent:claude", "/w/one");
+        assert_eq!(
+            store.agent_directories("agent:claude").to_vec(),
+            vec!["/w/one", "/w/two"]
+        );
+        // Other agents keep their own list; blank folders are ignored.
+        store.record_agent_directory("agent:codex", "/w/three");
+        store.record_agent_directory("agent:codex", "   ");
+        assert_eq!(
+            store.agent_directories("agent:codex").to_vec(),
+            vec!["/w/three"]
+        );
+        assert_eq!(store.agent_directories("agent:claude").len(), 2);
+
+        // Only the most recent few are kept, so the picker stays short.
+        for i in 0..12 {
+            store.record_agent_directory("agent:claude", &format!("/w/{i}"));
+        }
+        let kept = store.agent_directories("agent:claude").to_vec();
+        assert_eq!(kept.len(), 8);
+        assert_eq!(kept[0], "/w/11");
+        assert_eq!(kept[7], "/w/4");
+
+        store.save().unwrap();
+        let raw = std::fs::read_to_string(&store.path).unwrap();
+        let disk: ConfigFile = serde_json::from_str(&raw).unwrap();
+        assert_eq!(disk.agent_directories["agent:claude"], kept);
+        assert_eq!(
+            disk.agent_directories["agent:codex"],
+            vec!["/w/three".to_string()]
+        );
+
+        // Settings lists the same records and can prune them; removing the
+        // last folder drops the agent's entry.
+        let records = store.agent_folder_records();
+        assert_eq!(records.len(), 2);
+        store.remove_agent_directory("agent:claude", "/w/11");
+        assert_eq!(store.agent_directories("agent:claude").len(), 7);
+        store.remove_agent_directory("agent:codex", "/w/three");
+        assert!(store.agent_directories("agent:codex").is_empty());
+        assert_eq!(store.agent_folder_records().len(), 1);
+        store.clear_agent_directories("agent:claude");
+        assert!(store.agent_folder_records().is_empty());
+
+        let _ = std::fs::remove_file(&store.path);
+    }
+
     #[test]
     fn wallpaper_defaults_to_ms_but_keeps_explicit_choice() {
         // Fresh install (no file).
         let fresh = fresh_config();
         assert_eq!(fresh.wallpaper, "builtin:ms");
-        assert!((fresh.wallpaper_overlay - 0.85).abs() < f32::EPSILON);
+        assert!((fresh.wallpaper_overlay - DEFAULT_WALLPAPER_OVERLAY).abs() < f32::EPSILON);
         // User upgrading from before the feature: JSON without the key.
         let cfg: ConfigFile = serde_json::from_str("{}").unwrap();
         assert_eq!(cfg.wallpaper, "builtin:tech");
@@ -4543,22 +4831,27 @@ mod tests {
     }
 
     #[test]
-    fn wallpaper_transparency_default_migrates_without_overwriting_custom_value() {
+    fn wallpaper_transparency_absorbs_the_backdrop_slider() {
+        // Any pre-rev-4 config ends up on the single shared background opacity:
+        // the old backdrop-layer value when there was one, the current default
+        // otherwise, so the wallpaper keeps looking the way it did.
         let mut old_default = ConfigFile {
             wallpaper_overlay: PREVIOUS_DEFAULT_WALLPAPER_OVERLAY,
             defaults_rev: 2,
             ..ConfigFile::default()
         };
         assert!(migrate_defaults(&mut old_default));
-        assert!((old_default.wallpaper_overlay - 0.85).abs() < f32::EPSILON);
+        assert!((old_default.wallpaper_overlay - DEFAULT_WALLPAPER_OVERLAY).abs() < f32::EPSILON);
 
-        let mut custom = ConfigFile {
+        let mut with_backdrop = ConfigFile {
             wallpaper_overlay: 0.70,
-            defaults_rev: 2,
+            wallpaper_gap_dim: Some(0.2),
+            defaults_rev: 3,
             ..ConfigFile::default()
         };
-        assert!(migrate_defaults(&mut custom));
-        assert!((custom.wallpaper_overlay - 0.70).abs() < f32::EPSILON);
+        assert!(migrate_defaults(&mut with_backdrop));
+        assert!((with_backdrop.wallpaper_overlay - 0.2).abs() < f32::EPSILON);
+        assert!(with_backdrop.wallpaper_gap_dim.is_none());
     }
 
     #[test]

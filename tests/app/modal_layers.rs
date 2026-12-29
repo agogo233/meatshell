@@ -71,9 +71,50 @@ fn bind_cancellations(ui: &AppWindow, calls: Rc<RefCell<Vec<&'static str>>>, win
         count.borrow_mut().push("host-key");
         resolve_front_hostkey(&weak.upgrade().unwrap(), window_id, false);
     });
+    let count = calls.clone();
     ui.on_paste_confirm_cancelled(move || {
-        calls.borrow_mut().push("paste");
+        count.borrow_mut().push("paste");
     });
+    let weak = ui.as_weak();
+    let count = calls.clone();
+    ui.on_cancel_command_params(move || {
+        count.borrow_mut().push("command-params");
+        weak.upgrade().unwrap().set_param_prompt_open(false);
+    });
+    let weak = ui.as_weak();
+    ui.on_agent_dir_cancel(move || {
+        weak.upgrade().unwrap().set_agent_dir_open(false);
+    });
+}
+
+#[test]
+fn agent_folder_picker_offers_the_agents_own_recent_folders() {
+    std::thread::spawn(|| {
+        let (ui, _window, _) = host();
+        let dir = std::env::temp_dir().join(format!("ms-agent-dir-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = crate::config::fixture_store(dir.join("sessions.json"), vec![]);
+        store.set_agent_directory("/fallback");
+        store.record_agent_directory("agent:claude", "/w/two");
+        store.record_agent_directory("agent:claude", "/w/one");
+        agents::open_directory_picker(&ui, &store, "agent:claude");
+        assert!(ui.get_agent_dir_open());
+        assert_eq!(ui.get_agent_dir_agent(), "Claude Code");
+        // Newest folder first, and preselected so Enter starts there.
+        assert_eq!(ui.get_agent_dir_current(), "/w/one");
+        let history = ui.get_agent_dir_history();
+        assert_eq!(history.row_count(), 2);
+        assert_eq!(history.row_data(0).unwrap(), "/w/one");
+        assert_eq!(history.row_data(1).unwrap(), "/w/two");
+        // An agent used for the first time falls back to the Settings default.
+        agents::open_directory_picker(&ui, &store, "agent:codex");
+        assert_eq!(ui.get_agent_dir_agent(), "Codex");
+        assert_eq!(ui.get_agent_dir_current(), "/fallback");
+        assert_eq!(ui.get_agent_dir_history().row_count(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    })
+    .join()
+    .unwrap();
 }
 
 #[test]
@@ -140,6 +181,11 @@ fn every_app_modal_cancels_after_keyboard_navigation() {
                 AppWindow::get_batch_import_open,
             ),
             (
+                "agent-dir",
+                AppWindow::set_agent_dir_open,
+                AppWindow::get_agent_dir_open,
+            ),
+            (
                 "delete",
                 AppWindow::set_confirm_delete_open,
                 AppWindow::get_confirm_delete_open,
@@ -148,6 +194,11 @@ fn every_app_modal_cancels_after_keyboard_navigation() {
                 "paste",
                 AppWindow::set_paste_confirm_open,
                 AppWindow::get_paste_confirm_open,
+            ),
+            (
+                "command-params",
+                AppWindow::set_param_prompt_open,
+                AppWindow::get_param_prompt_open,
             ),
             (
                 "host-key",
@@ -190,11 +241,10 @@ fn every_app_modal_cancels_after_keyboard_navigation() {
             for _ in 0..32 {
                 key(&window, Key::Backtab);
             }
-            let command = if cfg!(target_os = "macos") {
-                Key::Meta
-            } else {
-                Key::Control
-            };
+            // The modal tests `event.modifiers.control`: slint's macOS backend
+            // reports Command as the control modifier, and a synthetic event
+            // can only set it by pressing Control itself.
+            let command = Key::Control;
             window.dispatch_event(WindowEvent::KeyPressed {
                 text: command.into(),
             });
@@ -209,7 +259,7 @@ fn every_app_modal_cancels_after_keyboard_navigation() {
                 "{name}: reverse navigation escaped the modal"
             );
         }
-        for expected in ["session", "host-key", "credentials", "mfa", "paste"] {
+        for expected in ["session", "host-key", "credentials", "mfa", "paste", "command-params"] {
             assert_eq!(calls.borrow().iter().filter(|&&s| s == expected).count(), 2);
         }
     })

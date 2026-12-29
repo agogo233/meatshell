@@ -33,12 +33,12 @@ import { SystemInfoWindow, SysInfoRow, SysMetricRow, SysNetRow } from "system_in
 import { EditorWindow } from "editor_window.slint";
 import { EditorPane, EditorFindResult, EditorDoc } from "editor_pane.slint";
 import { RdpView, RdpTabState } from "rdp_view.slint";
-import { InterfacePanel, OutputRuleItem, WslProfileInfo, CustomAgentInfo, CustomShellInfo, CredentialInfo, ColorThemeItem, TermSchemeItem, SettingsHit } from "interface_panel.slint";
+import { InterfacePanel, OutputRuleItem, WslProfileInfo, AgentFolderRecordInfo, CustomAgentInfo, CustomShellInfo, BuiltinLauncherInfo, CredentialInfo, ColorThemeItem, TermSchemeItem, SettingsHit } from "interface_panel.slint";
 // Re-export so `slint::include_modules!` generates the detached Rust window types.
 export { ProcWindow, SystemInfoWindow, EditorWindow }
 import { ComboBox, SpinBox, LineEdit, Button, ScrollView, CheckBox, Palette } from "std-widgets.slint";
 
-export { SessionInfo, LaunchItem, SessionDraft, JumpHop, TabInfo, SftpEntry, SftpTreeNode, TunnelInfo, QuickCmd, PortFwd, WslProfileInfo, CustomAgentInfo, CustomShellInfo, CredentialInfo, ThemePalette, ColorThemeItem, TermColors, TermSchemeItem, SettingsHit, SftpPathSuggestion, SftpPathSuggestions }
+export { SessionInfo, LaunchItem, SessionDraft, JumpHop, TabInfo, SftpEntry, SftpTreeNode, TunnelInfo, QuickCmd, PortFwd, WslProfileInfo, AgentFolderRecordInfo, CustomAgentInfo, CustomShellInfo, BuiltinLauncherInfo, CredentialInfo, ThemePalette, ColorThemeItem, TermColors, TermSchemeItem, SettingsHit, SftpPathSuggestion, SftpPathSuggestions }
 
 // --- TerminalState ---------------------------------------------------------
 // Per-terminal view-model exposed to Rust. A TabInfo has the metadata; the
@@ -139,6 +139,15 @@ export struct TerminalState {
     // Path completion caches (see sftp_complete.rs): one per path-bar side.
     sftp-suggest: SftpPathSuggestions,
     sftp-local-suggest: SftpPathSuggestions,
+    // Command-bar remote path picker (#251): per tab, so switching tabs returns
+    // to the folder the picker was browsing.
+    picker-open: bool,
+    picker-path: string,
+    picker-entries: [SftpEntry],
+    picker-loading: bool,
+    picker-message: string,
+    picker-insert: string,        // path to append to the command input
+    picker-insert-sequence: int,  // bumped to trigger the append
     font-size: int,             // per-session zoom override in px (0 = follow window)
     tunnels: [TunnelInfo],      // runtime SSH tunnels (#206)
     sftp-collapsed: bool,       // SFTP panel minimised — per session (#v0.5)
@@ -305,7 +314,7 @@ component IconBtn inherits Rectangle {
         width: 100%; height: 100%;
         border-radius: Theme.radius-sm;
         background: ta.has-hover ? Theme.bg-hover
-            : (root.active ? Theme.accent.with-alpha(0.16) : transparent);
+            : (root.active ? Theme.select-wash(0.16) : transparent);
         animate background { duration: 120ms; easing: ease-out; }
     }
 
@@ -755,6 +764,19 @@ export component AppWindow inherits Window {
     in property <[string]> history-preview;          // history-view flattened to one line each (#419)
     in property <[bool]> history-is-command;         // row is a $PATH command, not history (#583)
     callback run-command(string /* tab-id */, string /* cmd */, bool /* to-all */);
+    // Command-bar remote path picker (#251): browse the session's folders and
+    // insert a path into the command input.
+    callback pick-remote-path(string /* tab-id */);
+    callback pick-remote-entry(string /* tab-id */, string /* path */, bool /* is-dir */);
+    callback close-picker(string /* tab-id */);
+    // A command with `#{name}` placeholders (#251) opens this dialog first; the
+    // values line up with `param-names`, and confirming sends the resolved
+    // command exactly as `run-command` would have.
+    in-out property <bool> param-prompt-open: false;
+    in-out property <[string]> param-names;
+    in-out property <[string]> param-values;
+    callback submit-command-params([string] /* values */);
+    callback cancel-command-params();
     callback copy-text(string);                 // copy a history command (#96)
     callback delete-history(int /* index */);   // remove a history entry (#96)
     callback delete-history-cmd(string /* cmd */);   // remove a history entry by command (#101)
@@ -815,6 +837,14 @@ export component AppWindow inherits Window {
     // Two-way binding to Theme.dark — Rust reads/writes this property and
     // Slint propagates it to every widget that references Theme colours.
     in-out property <bool> dark-mode <=> Theme.dark;
+    // Light/dark preference (#646): "system" follows the OS appearance,
+    // "light" / "dark" pin one. Persisted by Rust; the sidebar toggle writes
+    // light/dark here so the settings choice stays in step.
+    in-out property <string> theme-pref: "system";
+    callback set-theme-pref(string);
+    // Internal (#646): the OS appearance changed while the preference is
+    // "system", so Rust applies it without going through the settings page.
+    callback apply-system-theme(bool /* dark */);
     // Keep Slint's std-widgets (LineEdit / Button / ComboBox in the dialogs) in
     // step with our theme — otherwise in light mode they keep the platform/dark
     // palette and their text/borders blend into the light dialog background.
@@ -867,16 +897,18 @@ export component AppWindow inherits Window {
     in-out property <bool> wallpaper-active <=> Theme.wallpaper-active;
     in-out property <color> wp-accent <=> Theme.wp-accent;
     in-out property <color> wp-tint <=> Theme.wp-tint;
-    // User-adjustable wallpaper overlay opacity (0.30–1.00), persisted.
+    // The one background opacity every window/page shares (0 = wallpaper fully
+    // visible, 1 = fully covered). Persisted and shown as the "Wallpaper
+    // transparency" percentage in Settings.
     in-out property <float> wallpaper-overlay <=> Theme.panel-alpha;
     callback persist-wallpaper-overlay(float);
+    // Keep dialogs, menus and editors opaque over a wallpaper (readability).
+    in-out property <bool> opaque-popups <=> Theme.opaque-popups;
+    callback persist-opaque-popups(bool);
     // Panel layout style (Settings › Wallpaper & theme): rounded floating
     // cards separated by gaps, or square panels divided by 1px lines.
     in-out property <bool> flat-panels <=> Theme.flat-panels;
     callback set-flat-panels(bool);
-    // Transparency mode: how much the gaps between panels are dimmed (0–0.8).
-    in-out property <float> wallpaper-gap-dim <=> Theme.gap-dim;
-    callback persist-wallpaper-gap-dim(float);
     // Colour theme presets + the immersive-colours switch (Settings ›
     // Wallpaper & theme). Rust fills the palettes from the chosen preset.
     in-out property <ThemePalette> theme-palette-dark <=> Theme.palette-dark;
@@ -1186,6 +1218,7 @@ export component AppWindow inherits Window {
     in-out property <string> group-dialog-name;
     in-out property <string> group-dialog-error;
     callback delete-group(string /* name */);
+    callback move-group(string /* path */, int /* dir */);
     callback submit-group(string /* orig */, string /* parent */, string /* name */) -> string;
     callback toggle-theme();               // flip dark ↔ light
     // Session sync / broadcast input (#78 pt.4): mirror keystrokes to every
@@ -1266,6 +1299,7 @@ export component AppWindow inherits Window {
     in-out property <length> sftp-panel-height: 220px; // shared; lets Rust locate the drop zone
     in-out property <length> sftp-panel-width: 380px;  // SFTP extent when docked left/right
     in-out property <string> sftp-dock: "bottom";      // SFTP dock edge, shared across tabs
+    changed sftp-dock => { root.dock-layout-changed(); }
     // Split (local/remote) view state, remembered across restarts (#532).
     in-out property <bool> sftp-split-enabled: false;
     in-out property <string> sftp-last-local-dir;       // last local folder shown
@@ -1322,6 +1356,8 @@ export component AppWindow inherits Window {
     in property <[CustomAgentInfo]> custom-agents;
     // Settings → AI agents: the folder every launcher starts in (#629).
     in property <string> agent-directory;
+    // Folders the working-folder popup recorded per agent.
+    in property <[AgentFolderRecordInfo]> agent-folder-records;
     in-out property <string> agent-new-name;
     in-out property <string> agent-new-command;
     in-out property <string> agent-new-directory;
@@ -1330,9 +1366,25 @@ export component AppWindow inherits Window {
     callback pick-agent-directory();
     callback pick-agent-default-directory();
     callback clear-agent-default-directory();
+    callback remove-agent-folder-record(string, string);
+    callback clear-agent-folder-records(string);
     // Settings → Local shells (#533, #538): detected + user-defined shells.
     in property <[CustomShellInfo]> custom-shells;
-    in property <string> detected-shells;
+    // Built-in / detected launchers, editable in Settings (#612).
+    in property <[BuiltinLauncherInfo]> builtin-shells;
+    in property <[BuiltinLauncherInfo]> builtin-agents;
+    in-out property <string> shell-edit-id;
+    in-out property <bool> shell-edit-builtin;
+    in-out property <string> agent-edit-id;
+    in-out property <bool> agent-edit-builtin;
+    in-out property <bool> launchers-scanning;
+    callback edit-launcher(string);
+    callback update-shell(string, string, string, string, string);
+    callback update-agent(string, string, string, string);
+    callback set-launcher-hidden(string, bool);
+    callback reset-launchers(string);
+    // Rust-only: a re-scan finished; refresh every window.
+    callback launchers-rescanned();
     in-out property <string> shell-new-name;
     in-out property <string> shell-new-program;
     in-out property <string> shell-new-args;
@@ -1385,6 +1437,13 @@ export component AppWindow inherits Window {
     in property <[DividerGeomInfo]> dock-dividers;
     // Central content rect (the terminal) left over after every edge stack is
     // carved off; gaps are the taken thickness on each side.
+    // Set by Rust when the active SFTP panel shares the collapsed resource
+    // panel's edge column (#616): `sftp-merged` while either state applies,
+    // `sftp-merged-expanded` while the SFTP panel is open and drawing over
+    // that column (the resource strip is then gone and the SFTP toolbar offers
+    // the way back).
+    in-out property <bool> sftp-merged: false;
+    in-out property <bool> sftp-merged-expanded: false;
     in-out property <length> dock-central-x: 0px;
     in-out property <length> dock-central-y: 0px;
     in-out property <length> dock-central-w: 1200px;
@@ -1544,12 +1603,14 @@ export component AppWindow inherits Window {
         root.hostkey-prompt-open ? ModalKind.host-key :
         root.confirm-delete-open ? ModalKind.delete-confirm :
         root.paste-confirm-open ? ModalKind.paste-confirm :
+        root.param-prompt-open ? ModalKind.command-params :
         root.qcg-open ? ModalKind.command-group :
         root.sftp-prompt-open ? ModalKind.sftp-prompt :
         root.chmod-open ? ModalKind.permissions :
         root.tab-rename-open ? ModalKind.tab-rename :
         root.group-dialog-open ? ModalKind.group :
         root.batch-import-open ? ModalKind.batch-import :
+        root.agent-dir-open ? ModalKind.agent-dir :
         root.dialog-open ? ModalKind.session :
         root.quick-cmd-manage-open ? ModalKind.quick-commands :
         root.renderer-hint-open ? ModalKind.renderer-hint :
@@ -1576,6 +1637,16 @@ export component AppWindow inherits Window {
     in-out property <bool> batch-import-open: false;  // text batch-import dialog (#150)
     in-out property <string> batch-import-text;       // the textarea content
     callback batch-import-confirm(string /* pasted text */);
+    // Working-folder picker for a detected agent launcher. `agent-dir-history`
+    // holds that agent's recent folders, newest first; the first one is
+    // preselected by Rust.
+    in-out property <bool> agent-dir-open: false;
+    in-out property <string> agent-dir-agent;      // display name of the agent
+    in-out property <string> agent-dir-current;    // the folder that will be used
+    in-out property <[string]> agent-dir-history;
+    callback agent-dir-confirm();
+    callback agent-dir-cancel();
+    callback agent-dir-browse();                   // native folder picker
     // Multi-line terminal paste safety prompt (#262).
     in-out property <bool> paste-confirm-open: false;
     in-out property <string> paste-confirm-tab;
@@ -1642,6 +1713,8 @@ export component AppWindow inherits Window {
     callback tab-rename-request(string /* tab-id */);
     // Save the ssh connection running in a local tab as a session (#501).
     callback tab-save-session(string /* tab-id */);
+    callback tab-serial-action(string /* tab-id */) -> int;
+    callback tab-serial-toggle(string /* tab-id */, int /* action */);
     // Session log from the tab menu (#535).
     callback tab-log-active(string /* tab-id */) -> bool;
     callback tab-log-toggle(string /* tab-id */);
@@ -1686,6 +1759,9 @@ export component AppWindow inherits Window {
     callback refresh-sidebar();
     changed active-tab-id => {
         root.refresh-sidebar();
+        // The newly active tab may carry its own SFTP panel / collapsed state,
+        // which decides whether it shares the resource strip (#616).
+        root.dock-layout-changed();
         // Closing the last session destroys the terminal's IME focus anchor
         // and nothing else re-claims focus — with no focused item, Slint
         // delivers keys nowhere, stranding the zen escape shortcut (and every
@@ -1853,6 +1929,8 @@ export component AppWindow inherits Window {
     callback terminal-scroll-to(string /* tab-id */, int /* offset */); // scrollbar drag (#103)
     // Mouse event forwarded to a mouse-tracking TUI app (#terminal-mouse).
     callback terminal-mouse(string /* tab-id */, int /* kind */, int /* button */, int /* row */, int /* col */) -> bool;
+    // Terminal gained/lost focus, for DECSET ?1004 focus reporting.
+    callback terminal-focus(string /* tab-id */, bool /* focused */);
     // Drag-selection lifecycle (grid row/col coordinates).
     callback term-select-start(string /* tab-id */, int /* row */, int /* col */, bool /* ctrl */, bool /* shift */);
     callback term-select-update(string /* tab-id */, int /* row */, int /* col */);
@@ -1893,13 +1971,16 @@ export component AppWindow inherits Window {
         height: parent.height;
         // .sig { background:#0a0c0f } — one flat ink, no haze. The skin's
         // character comes from the strip and the accent, not from a glow.
-        background: Theme.dark ? #0a0c0f : #efe9dd;
+        // With a wallpaper active every skin keeps its decoration but drops its
+        // opaque fill, so the user's background shows through in all of them.
+        background: Theme.wallpaper-active ? transparent : (Theme.dark ? #0a0c0f : #efe9dd);
     }
     if Theme.skin-aurora : Rectangle {
         x: 0; y: 0;
         width: parent.width;
         height: parent.height;
-        background: Theme.dark ? #070b0a : #e4e8e1;
+        // Over a wallpaper the base goes transparent; the aurora blobs stay on top.
+        background: Theme.wallpaper-active ? transparent : (Theme.dark ? #070b0a : #e4e8e1);
         // .aur .wp is inset -14% and blurred 42px at 62% opacity. Without
         // runtime blur the softness has to be baked into six gradient stops,
         // and the blobs have to be oversized so their edges never land inside
@@ -1953,9 +2034,10 @@ export component AppWindow inherits Window {
         width: parent.width;
         height: parent.height;
         // .chr + .chr .body: paper at the top, cool aluminium at the bottom.
-        background: Theme.dark
+        // Over a wallpaper the base goes transparent and the sheen stays.
+        background: Theme.wallpaper-active ? transparent : (Theme.dark
             ? @linear-gradient(180deg, #1d2126 0%, #16181b 54%, #101214 100%)
-            : @linear-gradient(180deg, #f5f4f0 0%, #efeeea 48%, #e6e4dd 100%);
+            : @linear-gradient(180deg, #f5f4f0 0%, #efeeea 48%, #e6e4dd 100%));
         // .chr .sheen, 104°, at the board's own stops (0 → .55 white → .045
         // black → .35 white → 0). One fixed reflection; no looping animation,
         // because a full-window redraw every frame is exactly what the board's
@@ -2056,16 +2138,19 @@ export component AppWindow inherits Window {
             spacing: 0;
 
             // macOS immersive bar: a strip under the native traffic-light buttons.
-            // Frosted like the other panels (bg-panel) so it matches in both themes —
-            // a plain transparent strip would show the raw wallpaper here and look dark
-            // in light mode. Left as a plain reserve (no TouchArea) so macOS's own title
-            // bar keeps handling the window drag in this region.
+            // Without a wallpaper it is frosted like the other panels (bg-panel) so
+            // it matches in both themes; with one it turns transparent so the image
+            // reaches the top edge (see the background below). Left as a plain
+            // reserve (no TouchArea) so macOS's own title bar keeps handling the
+            // window drag in this region.
             if root.titlebar-inset > 0px : Rectangle {
                 height: root.titlebar-inset;
                 // The board's title bar is its own gradient, one step above the
                 // window body, with a 1px rule underneath — that pair is what
                 // makes the signal strip below it read as a recessed channel.
-                background: Theme.skin-signal
+                // With a wallpaper it steps aside like every other surface, so
+                // the image covers the window all the way to the top edge.
+                background: root.wallpaper-active ? transparent : Theme.skin-signal
                     ? (Theme.dark
                         ? @linear-gradient(180deg, #111419 0%, #0d1014 100%)
                         : @linear-gradient(180deg, #fbf7ef 0%, #f6f0e5 100%))
@@ -2182,6 +2267,11 @@ export component AppWindow inherits Window {
                 root.quick-panel-open && root.quick-panel-collapsed
                 && !dock-area.quick-merge-welcome && root.sidebar-collapsed
                 && root.quick-panel-dock == root.sidebar-dock;
+            // A folded SFTP panel docked on the same side as the collapsed
+            // resource panel rides in the same ToolStrip instead of opening a
+            // second 36px column inside the terminal (#616).
+            property <bool> sftp-in-strip:
+                root.sftp-merged && !root.sftp-merged-expanded;
             property <length> quick-outer-strip:
                 !root.hide-panels && root.quick-panel-open && root.quick-panel-collapsed
                     && !dock-area.quick-merge-welcome && !dock-area.quick-merge-sidebar
@@ -2763,6 +2853,8 @@ export component AppWindow inherits Window {
                         tab-duplicate(id) => { root.tab-duplicate(id); }
                         tab-rename-request(id) => { root.tab-rename-request(id); }
                         tab-save-session(id) => { root.tab-save-session(id); }
+                        tab-serial-action(id) => { return root.tab-serial-action(id); }
+                        tab-serial-toggle(id, action) => { root.tab-serial-toggle(id, action); }
                         tab-log-active(id) => { return root.tab-log-active(id); }
                         tab-log-toggle(id) => { root.tab-log-toggle(id); }
                         tab-drag-move(id, ax, ay, own-strip) => {
@@ -2867,6 +2959,7 @@ export component AppWindow inherits Window {
                             root.group-dialog-error = "";
                             root.group-dialog-open = true;
                         }
+                        move-group(g, dir) => { root.move-group(g, dir); }
                         delete-group(name) => { root.delete-group(name); }
                         remove-session(id) => { root.remove-session(id); }
                         cycle-tab(reverse) => { root.cycle-tab(reverse); }
@@ -3036,6 +3129,16 @@ export component AppWindow inherits Window {
                         history-preview: root.history-preview;
                         history-is-command: root.history-is-command;
                         run-command(cmd, all) => { root.run-command(term.id, cmd, all); }
+                        picker-open: term.picker-open;
+                        picker-path: term.picker-path;
+                        picker-entries: term.picker-entries;
+                        picker-loading: term.picker-loading;
+                        picker-message: term.picker-message;
+                        picker-insert: term.picker-insert;
+                        picker-insert-sequence: term.picker-insert-sequence;
+                        pick-remote-path() => { root.pick-remote-path(term.id); }
+                        pick-remote-entry(path, is-dir) => { root.pick-remote-entry(term.id, path, is-dir); }
+                        close-picker() => { root.close-picker(term.id); }
                         copy-text(t) => { root.copy-text(t); }
                         delete-history(i) => { root.delete-history(i); }
                         delete-history-cmd(c) => { root.delete-history-cmd(c); }
@@ -3192,6 +3295,7 @@ export component AppWindow inherits Window {
                         terminal-wheel(d, c, r) => { root.terminal-wheel(term.id, d, c, r); }
                         terminal-scroll-to(o) => { root.terminal-scroll-to(term.id, o); }
                         terminal-mouse(kind, btn, r, c) => { root.terminal-mouse(term.id, kind, btn, r, c); }
+                        terminal-focus(f) => { root.terminal-focus(term.id, f); }
                         select-start(r, c, ctrl, shift) => { root.term-select-start(term.id, r, c, ctrl, shift); }
                         select-update(r, c) => { root.term-select-update(term.id, r, c); }
                         select-end() => { root.term-select-end(term.id); }
@@ -3589,6 +3693,7 @@ export component AppWindow inherits Window {
                         root.group-dialog-error = "";
                         root.group-dialog-open = true;
                     }
+                    move-group(g, dir) => { root.move-group(g, dir); }
                     delete-group(name) => { root.delete-group(name); }
                     remove-session(id) => { root.remove-session(id); }
                 }
@@ -4404,7 +4509,7 @@ export component AppWindow inherits Window {
                                     spacing: 4px;
                                     Text {
                                         text: t.is-upload ? "\u{E5D8}" : "\u{E5DB}"; // up / down arrow
-                                        color: t.is-upload ? #639922 : #7c3aed;  // upload=green, download=accent purple
+                                        color: t.is-upload ? Theme.success : Theme.accent;  // upload=green, download=accent
                                         font-family: "Material Icons";
                                         font-size: Theme.fs-md;
                                         vertical-alignment: center;
@@ -5131,7 +5236,7 @@ export component AppWindow inherits Window {
                                     x: gmx; y: gmy; width: 150px;
                                     height: (q.orig-index == -1 ? 3 : 2) * 30px + 9px;
                                     Rectangle {
-                                        background: Theme.popup-bg; border-radius: Theme.radius-sm;
+                                        background: Theme.menu-bg; border-radius: Theme.radius-sm;
                                         border-width: 1px; border-color: Theme.border-strong;
                                         drop-shadow-blur: 10px; drop-shadow-color: #00000050;
                                         VerticalLayout {
@@ -5147,11 +5252,11 @@ export component AppWindow inherits Window {
                                             }
                                             if q.orig-index == -1 : Rectangle {
                                                 height: 30px; border-radius: Theme.radius-sm;
-                                                background: qdg-ta.has-hover ? #cc333320 : transparent;
+                                                background: qdg-ta.has-hover ? Theme.danger.with-alpha(0.16) : transparent;
                                                 qdg-ta := TouchArea { mouse-cursor: pointer; clicked => { root.delete-quick-group(q.group); } }
                                                 HorizontalLayout { padding-left: 10px; spacing: 8px;
-                                                    Text { text: "\u{E872}"; font-family: "Material Icons"; color: #cc3333; font-size: Theme.fs-sm; vertical-alignment: center; }
-                                                    Text { text: root.lang-en ? "Delete group" : "删除分组"; color: #cc3333; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; } }
+                                                    Text { text: "\u{E872}"; font-family: "Material Icons"; color: Theme.danger; font-size: Theme.fs-sm; vertical-alignment: center; }
+                                                    Text { text: root.lang-en ? "Delete group" : "删除分组"; color: Theme.danger; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; } }
                                             }
                                             Rectangle {
                                                 height: 30px; border-radius: Theme.radius-sm;
@@ -5253,7 +5358,7 @@ export component AppWindow inherits Window {
                                     x: ctx-x; y: ctx-y; width: 160px;
                                     height: qctx-vl.preferred-height;
                                     Rectangle {
-                                        background: Theme.popup-bg; border-radius: Theme.radius-sm;
+                                        background: Theme.menu-bg; border-radius: Theme.radius-sm;
                                         border-width: 1px; border-color: Theme.border-strong;
                                         drop-shadow-blur: 10px; drop-shadow-color: #00000050;
                                         qctx-vl := VerticalLayout {
@@ -5271,11 +5376,11 @@ export component AppWindow inherits Window {
                                                     Text { text: "\u{E14D}"; font-family: "Material Icons"; color: Theme.text-secondary; font-size: Theme.fs-sm; vertical-alignment: center; }
                                                     Text { text: @tr("Duplicate"); color: Theme.text-primary; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; } } }
                                             Rectangle { height: 28px; border-radius: Theme.radius-sm;
-                                                background: qx-ta.has-hover ? #cc333320 : transparent;
+                                                background: qx-ta.has-hover ? Theme.danger.with-alpha(0.16) : transparent;
                                                 qx-ta := TouchArea { mouse-cursor: pointer; clicked => { root.delete-quick-command(q.orig-index); } }
                                                 HorizontalLayout { padding-left: 10px; spacing: 8px;
-                                                    Text { text: "\u{E872}"; font-family: "Material Icons"; color: #cc3333; font-size: Theme.fs-sm; vertical-alignment: center; }
-                                                    Text { text: @tr("Delete"); color: #cc3333; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; } } }
+                                                    Text { text: "\u{E872}"; font-family: "Material Icons"; color: Theme.danger; font-size: Theme.fs-sm; vertical-alignment: center; }
+                                                    Text { text: @tr("Delete"); color: Theme.danger; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; } } }
                                             Rectangle { height: 1px; background: Theme.border-subtle; }
                                             HorizontalLayout { padding-left: 10px; padding-top: 2px; spacing: 6px;
                                                 Text { text: "\u{E2C7}"; font-family: "Material Icons"; color: Theme.text-muted; font-size: Theme.fs-xs; vertical-alignment: center; }
@@ -5424,6 +5529,92 @@ export component AppWindow inherits Window {
                             root.submit-quick-group(root.qcg-orig, root.qcg-name);
                             root.qcg-open = false;
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Command parameters (#251): fill `#{name}` placeholders ------------
+    if root.param-prompt-open : ModalLayer {
+        is-open: true;
+        is-mac: root.is-mac;
+        covered: root.active-modal != ModalKind.command-params;
+        cancel-requested => { root.cancel-command-params(); }
+        width: parent.width;
+        height: parent.height;
+        background: #00000080;
+        dismiss-on-backdrop: true;
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 420px;
+            height: 360px;
+            background: Theme.popup-bg;
+            border-radius: Theme.radius-md;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #000000a0;
+            TouchArea {}   // swallow inside clicks
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+                Text {
+                    text: @tr("Command parameters");
+                    color: Theme.text-primary;
+                    font-size: Theme.fs-lg;
+                    font-weight: 700;
+                }
+                Text {
+                    text: @tr("Fill the fields the command asks for; a blank field stays as written.");
+                    color: Theme.text-muted;
+                    font-size: Theme.fs-xs;
+                    wrap: word-wrap;
+                }
+                ScrollView {
+                    vertical-stretch: 1;
+                    content-width: self.visible-width;
+                    content-height: max(self.visible-height, param-col.preferred-height);
+                    param-col := VerticalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        for name[i] in root.param-names : VerticalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: name;
+                                color: Theme.text-secondary;
+                                font-size: Theme.fs-sm;
+                            }
+                            LineEdit {
+                                text: i < root.param-values.length ? root.param-values[i] : "";
+                                font-family: Theme.ui-font-family;
+                                placeholder-text: @tr("Value");
+                                edited(v) => {
+                                    if (i < root.param-values.length) {
+                                        root.param-values[i] = v;
+                                    }
+                                }
+                                accepted => {
+                                    root.submit-command-params(root.param-values);
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    Button {
+                        text: root.lang-en ? "Cancel" : "取消";
+                        clicked => { root.cancel-command-params(); }
+                    }
+                    Button {
+                        text: root.lang-en ? "Run" : "运行";
+                        primary: true;
+                        clicked => { root.submit-command-params(root.param-values); }
                     }
                 }
             }
@@ -6294,6 +6485,129 @@ export component AppWindow inherits Window {
         }
     }
 
+    // Working-folder picker for a detected agent launcher: a click on the
+    // agent row lands here first, offering that agent's recent folders.
+    if root.agent-dir-open : ModalLayer {
+        is-open: true;
+        is-mac: root.is-mac;
+        covered: root.active-modal != ModalKind.agent-dir;
+        confirm-on-enter: true;
+        cancel-requested => { root.agent-dir-cancel(); }
+        confirm-requested => { root.agent-dir-confirm(); }
+        width: parent.width;
+        height: parent.height;
+        background: #000000aa;
+        dismiss-on-backdrop: true;
+        Rectangle {
+            width: 520px;
+            // No history yet: keep the card short instead of showing a tall
+            // empty list.
+            height: root.agent-dir-history.length == 0 ? 300px : 400px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Theme.popup-bg;
+            border-radius: Theme.radius-lg;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000080;
+            TouchArea {}   // swallow clicks inside the card
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 10px;
+                Text {
+                    text: root.lang-en ? "Choose a working folder" : "选择工作目录";
+                    color: Theme.text-primary;
+                    font-size: Theme.fs-xl;
+                    font-weight: 600;
+                }
+                Text {
+                    text: root.lang-en
+                        ? "Where should " + root.agent-dir-agent + " start?"
+                        : "选择 " + root.agent-dir-agent + " 的工作目录";
+                    color: Theme.text-secondary;
+                    font-size: Theme.fs-sm;
+                    wrap: word-wrap;
+                }
+                // Recent folders for this agent, newest first.
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: Theme.radius-sm;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    background: Theme.bg-root;
+                    clip: true;
+                    ScrollView {
+                        width: parent.width;
+                        height: parent.height;
+                        VerticalLayout {
+                            padding: 4px;
+                            spacing: 2px;
+                            if root.agent-dir-history.length == 0 : Text {
+                                text: root.lang-en
+                                    ? "No folders used yet — pick one below."
+                                    : "还没有历史目录，可用下方的「浏览…」选择。";
+                                color: Theme.text-muted;
+                                font-size: Theme.fs-sm;
+                            }
+                            for dir in root.agent-dir-history : Rectangle {
+                                height: 32px;
+                                border-radius: Theme.radius-sm;
+                                background: root.agent-dir-current == dir
+                                    ? Theme.bg-active : transparent;
+                                Text {
+                                    x: 8px;
+                                    width: parent.width - 16px;
+                                    text: dir;
+                                    color: Theme.text-primary;
+                                    font-family: Theme.font-mono;
+                                    font-size: Theme.fs-sm;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.agent-dir-current = dir; }
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    GhostButton {
+                        text: root.lang-en ? "Browse…" : "浏览…";
+                        clicked => { root.agent-dir-browse(); }
+                    }
+                    Text {
+                        text: root.agent-dir-current == ""
+                            ? (root.lang-en ? "Home folder" : "用户主目录")
+                            : root.agent-dir-current;
+                        color: Theme.text-muted;
+                        font-family: Theme.font-mono;
+                        font-size: Theme.fs-sm;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    GhostButton {
+                        text: @tr("Cancel");
+                        clicked => { root.agent-dir-cancel(); }
+                    }
+                    PrimaryButton {
+                        text: root.lang-en ? "Start here" : "在此启动";
+                        clicked => { root.agent-dir-confirm(); }
+                    }
+                }
+            }
+        }
+    }
+
     // Connect-time credential prompt (#110). Backdrop / Cancel abort the connect.
     if root.cred-prompt-open : ModalLayer {
         is-open: true;
@@ -6550,6 +6864,8 @@ export component AppWindow inherits Window {
                     vertical-stretch: 1;
                     lang-en: root.lang-en;
                     is-windows: root.is-windows;
+                    theme-pref: root.theme-pref;
+                    set-theme-pref(v) => { root.set-theme-pref(v); }
                     renderer-mode <=> root.renderer-mode;
                     term-fonts: root.term-fonts;
                     term-font-family: root.term-font-family;
@@ -6604,6 +6920,22 @@ export component AppWindow inherits Window {
                     ai-discovered-models: root.ai-discovered-models;
                     ai-discover-state: root.ai-discover-state;
                     ai-discover-error: root.ai-discover-error;
+                    backup-connections <=> root.backup-connections;
+                    backup-credentials <=> root.backup-credentials;
+                    backup-quick <=> root.backup-quick;
+                    backup-prefs <=> root.backup-prefs;
+                    backup-secrets <=> root.backup-secrets;
+                    backup-passphrase <=> root.backup-passphrase;
+                    backup-passphrase2 <=> root.backup-passphrase2;
+                    backup-inventory <=> root.backup-inventory;
+                    backup-status <=> root.backup-status;
+                    backup-busy <=> root.backup-busy;
+                    restore-loaded <=> root.restore-loaded;
+                    restore-locked <=> root.restore-locked;
+                    restore-passphrase <=> root.restore-passphrase;
+                    restore-preview <=> root.restore-preview;
+                    restore-conflicts <=> root.restore-conflicts;
+                    restore-overwrite <=> root.restore-overwrite;
                     download-always-ask <=> root.download-always-ask;
                     download-resume <=> root.download-resume;
                     session-log-enabled <=> root.session-log-enabled;
@@ -6631,7 +6963,8 @@ export component AppWindow inherits Window {
                     wallpaper-overlay <=> root.wallpaper-overlay;
                     flat-panels: root.flat-panels;
                     set-flat-panels(v) => { root.set-flat-panels(v); }
-                    wallpaper-gap-dim <=> root.wallpaper-gap-dim;
+                    opaque-popups <=> root.opaque-popups;
+                    set-opaque-popups(v) => { root.opaque-popups = v; root.persist-opaque-popups(v); }
                     current-wallpaper: root.current-wallpaper;
                     custom-wallpaper-name: root.custom-wallpaper-name;
                     wsl-profiles: root.wsl-profiles;
@@ -6639,11 +6972,18 @@ export component AppWindow inherits Window {
                     start-page: root.interface-start-page;
                     custom-agents: root.custom-agents;
                     agent-directory: root.agent-directory;
+                    agent-folder-records: root.agent-folder-records;
                     agent-new-name <=> root.agent-new-name;
                     agent-new-command <=> root.agent-new-command;
                     agent-new-directory <=> root.agent-new-directory;
                     custom-shells: root.custom-shells;
-                    detected-shells: root.detected-shells;
+                    builtin-shells: root.builtin-shells;
+                    builtin-agents: root.builtin-agents;
+                    shell-edit-id <=> root.shell-edit-id;
+                    shell-edit-builtin <=> root.shell-edit-builtin;
+                    agent-edit-id <=> root.agent-edit-id;
+                    agent-edit-builtin <=> root.agent-edit-builtin;
+                    launchers-scanning: root.launchers-scanning;
                     shell-new-name <=> root.shell-new-name;
                     shell-new-program <=> root.shell-new-program;
                     shell-new-args <=> root.shell-new-args;
@@ -6764,6 +7104,14 @@ export component AppWindow inherits Window {
                         root.ai-panel-collapsed = false;
                         root.dock-layout-changed();
                     }
+                    backup-page-opened => { root.backup-page-opened(); }
+                    backup-export-file => { root.backup-export-file(); }
+                    backup-export-webdav => { root.backup-export-webdav(); }
+                    restore-open-file => { root.restore-open-file(); }
+                    restore-from-webdav => { root.restore-from-webdav(); }
+                    restore-unlock => { root.restore-unlock(); }
+                    restore-apply(overwrite) => { root.restore-apply(overwrite); }
+                    restore-cancel => { root.restore-cancel(); }
                     set-download-always-ask(v) => { root.set-download-always-ask(v); }
                     set-download-resume(v) => { root.set-download-resume(v); }
                     set-session-log-enabled(v) => { root.set-session-log-enabled(v); }
@@ -6797,8 +7145,15 @@ export component AppWindow inherits Window {
                     pick-agent-directory => { root.pick-agent-directory(); }
                     pick-agent-default-directory => { root.pick-agent-default-directory(); }
                     clear-agent-default-directory => { root.clear-agent-default-directory(); }
+                    remove-agent-folder-record(id, dir) => { root.remove-agent-folder-record(id, dir); }
+                    clear-agent-folder-records(id) => { root.clear-agent-folder-records(id); }
                     add-custom-shell(name, program, args, directory) => { root.add-custom-shell(name, program, args, directory); }
                     remove-custom-shell(id) => { root.remove-custom-shell(id); }
+                    edit-launcher(id) => { root.edit-launcher(id); }
+                    update-shell(id, name, program, args, directory) => { root.update-shell(id, name, program, args, directory); }
+                    update-agent(id, name, command, directory) => { root.update-agent(id, name, command, directory); }
+                    set-launcher-hidden(id, hidden) => { root.set-launcher-hidden(id, hidden); }
+                    reset-launchers(kind) => { root.reset-launchers(kind); }
                     pick-shell-program => { root.pick-shell-program(); }
                     pick-shell-directory => { root.pick-shell-directory(); }
                     save-credential(id, name, user, auth, password, key-path) => {
@@ -6809,7 +7164,6 @@ export component AppWindow inherits Window {
                     remove-credential(id) => { root.remove-credential(id); }
                     pick-credential-key => { root.pick-credential-key(); }
                     persist-wallpaper-overlay(v) => { root.persist-wallpaper-overlay(v); }
-                    persist-wallpaper-gap-dim(v) => { root.persist-wallpaper-gap-dim(v); }
                 }
             }
             Rectangle {

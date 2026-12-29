@@ -133,7 +133,7 @@ component PathSuggestionPopup inherits Rectangle {
     callback pick(int);
     clip: true;
     height: root.items.length * 24px + 8px;
-    background: Theme.popup-bg;
+    background: Theme.menu-bg;
     border-radius: Theme.radius-sm;
     border-width: 1px;
     border-color: Theme.border-strong;
@@ -308,7 +308,7 @@ export component SftpPlacesButton inherits Rectangle {
         width: 320px;
         height: min(380px, root.rows-h + 8px);
         Rectangle {
-            background: Theme.popup-bg;
+            background: Theme.menu-bg;
             border-radius: Theme.radius-sm;
             border-width: 1px;
             border-color: Theme.border-strong;
@@ -483,7 +483,7 @@ component LocalPlacesButton inherits Rectangle {
         width: 250px;
         height: root.menu-h;
         Rectangle {
-            background: Theme.popup-bg;
+            background: Theme.menu-bg;
             border-radius: Theme.radius-sm;
             border-width: 1px;
             border-color: Theme.border-strong;
@@ -1016,10 +1016,10 @@ component LocalPane inherits Rectangle {
                     for entry[i] in root.entries : Rectangle {
                         height: 24px;
                         background: entry.selected
-                            ? #4a90e235
+                            ? Theme.select-wash(0.21)
                             : (i == root.selected-row
-                                ? #4a90e240
-                                : (row-ta.has-hover ? #4a90e225
+                                ? Theme.select-wash(0.25)
+                                : (row-ta.has-hover ? Theme.select-wash(0.14)
                                    : (mod(i, 2) == 0 ? transparent : #ffffff08)));
 
                         row-ta := TouchArea {
@@ -1195,7 +1195,7 @@ component LocalPane inherits Rectangle {
                 width: 168px;
                 height: 5 * 27px + 14px;
                 Rectangle {
-                    background: Theme.popup-bg;
+                    background: Theme.menu-bg;
                     border-radius: Theme.radius-sm;
                     border-width: 1px;
                     border-color: Theme.border-strong;
@@ -1307,8 +1307,17 @@ export component SftpPanel inherits Rectangle {
     in property <[string]> recent;
     in property <bool> bookmarked;      // current-path is bookmarked
     in property <bool> collapsed: false;   // when true only the toolbar shows
+    // Expanded in place of the collapsed resource panel (#616): draw the button
+    // that brings the resource panel back.
+    in property <bool> show-resource-expand: false;
+    callback expand-resource();
     in property <bool> show-tree: true;    // hide the directory tree when narrow (#dock)
     in property <bool> compact: false;     // side-docked + collapsed → render nothing but a clean strip (#dock)
+    // Docked to a left/right edge (#616). A side dock is narrow, so the upload
+    // action drops its filled accent button there: it would compete with the
+    // Files tab right beside it, and the plain icon sits better in the compact
+    // row next to the navigation buttons.
+    in property <bool> side-docked: false;
     // Split view (dual pane): a local-folder browser replaces the directory tree
     // on the left, the remote listing stays on the right, and each pane can copy
     // into the other. The remote path bar and its buttons keep working as before,
@@ -1998,6 +2007,27 @@ export component SftpPanel inherits Rectangle {
                     background: transparent;
                 }
 
+                // The resource panel is folded away while the SFTP panel covers
+                // its column (#616); this brings it back.
+                if root.show-resource-expand : Rectangle {
+                    width: 24px;
+                    height: 22px;
+                    border-radius: Theme.radius-sm;
+                    background: res-exp-ta.has-hover ? Theme.bg-hover : transparent;
+                    res-exp-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.expand-resource(); }
+                    }
+                    Text {
+                        text: "\u{E871}";   // dashboard — resource panel
+                        font-family: "Material Icons";
+                        color: Theme.text-secondary;
+                        font-size: Theme.fs-sm;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
                 Rectangle {
                     // The split view has no path row, so the toolbar can keep the
                     // tab labels even below the usual compact threshold.
@@ -2054,7 +2084,24 @@ export component SftpPanel inherits Rectangle {
                         mouse-cursor: pointer;
                         clicked => { root.navigate(".."); }
                     }
-                    Text { text: "↑"; color: Theme.text-secondary; font-size: Theme.fs-md;
+                    Text { text: "\u{E5D8}"; font-family: "Material Icons";
+                           color: Theme.text-secondary; font-size: Theme.fs-md;
+                           horizontal-alignment: center; vertical-alignment: center; }
+                }
+
+                // Refresh belongs beside the other primary actions, not two
+                // clicks deep in the overflow menu: it is used far more often
+                // than copy/paste-path (#616).
+                if root.narrow-toolbar && !root.dual && root.panel-mode == "files" : Rectangle {
+                    width: 24px; height: 22px;
+                    border-radius: Theme.radius-sm;
+                    background: compact-ref-ta.has-hover ? Theme.bg-hover : transparent;
+                    compact-ref-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.refresh(root.current-path); }
+                    }
+                    Text { text: "\u{E5D5}"; font-family: "Material Icons";
+                           color: Theme.text-secondary; font-size: Theme.fs-sm;
                            horizontal-alignment: center; vertical-alignment: center; }
                 }
 
@@ -2085,9 +2132,20 @@ export component SftpPanel inherits Rectangle {
                         background: Theme.bg-root;
                         border-width: 1px;
                         border-color: path-input.has-focus ? Theme.accent : Theme.border-subtle;
-                        path-input := TextInput {
+                        // Slint's single-line TextInput does not scroll itself
+                        // horizontally, so a long path was clipped and the caret
+                        // could walk off the visible area (#616). Let the field
+                        // grow to its text and slide it inside a viewport that
+                        // follows the caret, the same way LabeledInput does.
+                        toolbar-path-viewport := Rectangle {
                             x: 6px;
                             width: parent.width - 12px;
+                            height: parent.height;
+                            clip: true;
+                        path-input := TextInput {
+                            property <length> scroll-x: 0px;
+                            x: min(0px, max(parent.width - self.width - self.text-cursor-width, self.scroll-x));
+                            width: max(parent.width - self.text-cursor-width, self.preferred-width);
                             height: parent.height;
                             text <=> root.toolbar-path-text;
                             color: Theme.text-primary;
@@ -2096,6 +2154,13 @@ export component SftpPanel inherits Rectangle {
                             font-size: Theme.fs-sm;
                             vertical-alignment: center;
                             single-line: true;
+                            cursor-position-changed(pos) => {
+                                if pos.x + self.scroll-x < 0px {
+                                    self.scroll-x = -pos.x;
+                                } else if pos.x + self.scroll-x > parent.width - self.text-cursor-width {
+                                    self.scroll-x = parent.width - pos.x - self.text-cursor-width;
+                                }
+                            }
                             changed text => {
                                 if (self.text == root.suggest-caret-text) {
                                     self.set-selection-offsets(1000000, 1000000);
@@ -2124,6 +2189,7 @@ export component SftpPanel inherits Rectangle {
                                 root.suggest-open = false;
                                 root.navigate(self.text);
                             }
+                        }
                         }
                     }
                     // Copy the current path to the clipboard.
@@ -2374,7 +2440,9 @@ export component SftpPanel inherits Rectangle {
                     // read like the plain ↑ used for parent-directory nav.
                     width: root.narrow-toolbar ? 24px : 52px; height: 22px;
                     border-radius: Theme.radius-sm;
-                    background: ul-ta.has-hover ? Theme.accent-hover : Theme.accent;
+                    background: root.side-docked
+                        ? (ul-ta.has-hover ? Theme.bg-hover : transparent)
+                        : (ul-ta.has-hover ? Theme.accent-hover : Theme.accent);
                     ul-ta := TouchArea {
                         mouse-cursor: pointer;
                         clicked => { ul-menu.show(); }
@@ -2388,7 +2456,7 @@ export component SftpPanel inherits Rectangle {
                         width: 124px;
                         height: 2 * 27px + 8px;
                         Rectangle {
-                            background: Theme.popup-bg;
+                            background: Theme.menu-bg;
                             border-radius: Theme.radius-sm;
                             border-width: 1px;
                             border-color: Theme.border-strong;
@@ -2510,9 +2578,15 @@ export component SftpPanel inherits Rectangle {
                         background: Theme.bg-root;
                         border-width: 1px;
                         border-color: compact-path-input.has-focus ? Theme.accent : Theme.border-subtle;
-                        compact-path-input := TextInput {
+                        compact-path-viewport := Rectangle {
                             x: 6px;
                             width: parent.width - 12px;
+                            height: parent.height;
+                            clip: true;
+                        compact-path-input := TextInput {
+                            property <length> scroll-x: 0px;
+                            x: min(0px, max(parent.width - self.width - self.text-cursor-width, self.scroll-x));
+                            width: max(parent.width - self.text-cursor-width, self.preferred-width);
                             height: parent.height;
                             text <=> root.toolbar-path-text;
                             color: Theme.text-primary;
@@ -2520,6 +2594,13 @@ export component SftpPanel inherits Rectangle {
                             font-size: Theme.fs-sm;
                             vertical-alignment: center;
                             single-line: true;
+                            cursor-position-changed(pos) => {
+                                if pos.x + self.scroll-x < 0px {
+                                    self.scroll-x = -pos.x;
+                                } else if pos.x + self.scroll-x > parent.width - self.text-cursor-width {
+                                    self.scroll-x = parent.width - pos.x - self.text-cursor-width;
+                                }
+                            }
                             changed text => {
                                 if (self.text == root.suggest-caret-text) {
                                     self.set-selection-offsets(1000000, 1000000);
@@ -2548,6 +2629,7 @@ export component SftpPanel inherits Rectangle {
                                 root.suggest-open = false;
                                 root.navigate(self.text);
                             }
+                        }
                         }
                     }
                     // The first row surfaces refresh once wide enough (row1-refresh);
@@ -2599,9 +2681,9 @@ export component SftpPanel inherits Rectangle {
                             x: parent.width - self.width;
                             y: parent.height + 2px;
                             width: 142px;
-                            height: 3 * 27px + 8px;
+                            height: 2 * 27px + 8px;
                             Rectangle {
-                                background: Theme.popup-bg;
+                                background: Theme.menu-bg;
                                 border-radius: Theme.radius-sm;
                                 border-width: 1px;
                                 border-color: Theme.border-strong;
@@ -2625,10 +2707,6 @@ export component SftpPanel inherits Rectangle {
                                             compact-path-input.paste();
                                             root.navigate(compact-path-input.text);
                                         }
-                                    }
-                                    SftpMenuItem {
-                                        label: @tr("Refresh");
-                                        clicked => { root.refresh(root.current-path); }
                                     }
                                 }
                             }
@@ -2679,7 +2757,7 @@ export component SftpPanel inherits Rectangle {
                             background: node-ta.has-hover
                                 ? Theme.bg-hover
                                 : (node.path == root.current-path
-                                    ? #4a90e230
+                                    ? Theme.select-wash(0.19)
                                     : (mod(i, 2) == 0 ? transparent : #ffffff08));
 
                             node-ta := TouchArea {
@@ -2873,9 +2951,15 @@ export component SftpPanel inherits Rectangle {
                             background: Theme.bg-root;
                             border-width: 1px;
                             border-color: pane-path-input.has-focus ? Theme.accent : Theme.border-subtle;
-                            pane-path-input := TextInput {
+                            pane-path-viewport := Rectangle {
                                 x: 6px;
                                 width: parent.width - 12px;
+                                height: parent.height;
+                                clip: true;
+                            pane-path-input := TextInput {
+                                property <length> scroll-x: 0px;
+                                x: min(0px, max(parent.width - self.width - self.text-cursor-width, self.scroll-x));
+                                width: max(parent.width - self.text-cursor-width, self.preferred-width);
                                 height: parent.height;
                                 text <=> root.pane-path-text;
                                 color: Theme.text-primary;
@@ -2883,6 +2967,13 @@ export component SftpPanel inherits Rectangle {
                                 font-size: Theme.fs-sm;
                                 vertical-alignment: center;
                                 single-line: true;
+                                cursor-position-changed(pos) => {
+                                    if pos.x + self.scroll-x < 0px {
+                                        self.scroll-x = -pos.x;
+                                    } else if pos.x + self.scroll-x > parent.width - self.text-cursor-width {
+                                        self.scroll-x = parent.width - pos.x - self.text-cursor-width;
+                                    }
+                                }
                                 changed text => {
                                     if (self.text == root.suggest-caret-text) {
                                         self.set-selection-offsets(1000000, 1000000);
@@ -2911,6 +3002,7 @@ export component SftpPanel inherits Rectangle {
                                     root.suggest-open = false;
                                     root.navigate(self.text);
                                 }
+                            }
                             }
                         }
                         if root.list-w > 280px : SftpStarButton {
@@ -2984,18 +3076,23 @@ export component SftpPanel inherits Rectangle {
                                    horizontal-alignment: center; vertical-alignment: center; }
                         }
                         Rectangle {
-                            width: root.list-w > 330px ? 52px : 24px;
+                            width: (root.side-docked || root.list-w <= 330px) ? 24px : 52px;
                             height: 22px;
                             border-radius: Theme.radius-sm;
-                            background: pane-ul-ta.has-hover ? Theme.accent-hover : Theme.accent;
+                            background: root.side-docked
+                                ? (pane-ul-ta.has-hover ? Theme.bg-hover : transparent)
+                                : (pane-ul-ta.has-hover ? Theme.accent-hover : Theme.accent);
                             pane-ul-ta := TouchArea {
                                 mouse-cursor: pointer;
                                 clicked => { root.upload-clicked(root.current-path, false); }
                             }
                             Text {
-                                text: root.list-w > 330px ? @tr("Upload") : "\u{E2C6}";
-                                font-family: root.list-w > 330px ? Theme.ui-font-family : "Material Icons";
-                                color: #ffffff;
+                                text: root.side-docked
+                                    ? "\u{E2C6}"
+                                    : (root.list-w > 330px ? @tr("Upload") : "\u{E2C6}");
+                                font-family: (root.side-docked || root.list-w <= 330px)
+                                    ? "Material Icons" : Theme.ui-font-family;
+                                color: root.side-docked ? Theme.text-secondary : #ffffff;
                                 font-size: Theme.fs-sm;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
@@ -3201,7 +3298,7 @@ export component SftpPanel inherits Rectangle {
                         x: root.column-menu-x; y: root.column-menu-y;
                         width: 180px; height: 7 * 28px + 8px;
                         Rectangle {
-                            background: Theme.popup-bg;
+                            background: Theme.menu-bg;
                             border-radius: Theme.radius-sm;
                             border-width: 1px;
                             border-color: Theme.border-strong;
@@ -3389,13 +3486,13 @@ export component SftpPanel inherits Rectangle {
                                 height: root.file-row-height;
                                 // The folder a dragged row would move into (#611).
                                 background: i == root.drop-into-row
-                                    ? #4a90e266
+                                    ? Theme.accent.with-alpha(0.40)
                                     : (entry.selected
-                                        ? #4a90e235
+                                        ? Theme.select-wash(0.21)
                                         : (i == root.selected-row
-                                            ? #4a90e240
+                                            ? Theme.select-wash(0.25)
                                             : (row-ta.has-hover
-                                                ? #4a90e225
+                                                ? Theme.select-wash(0.14)
                                                 : (mod(i, 2) == 0 ? transparent : #ffffff08))));
 
                                 row-ta := TouchArea {
@@ -3646,7 +3743,7 @@ export component SftpPanel inherits Rectangle {
                             y: 0px;
                             width: root.file-menu-width;
                             height: root.file-menu-height;
-                            background: Theme.popup-bg;
+                            background: Theme.menu-bg;
                             border-radius: Theme.radius-sm;
                             border-width: 1px;
                             border-color: Theme.border-strong;
@@ -3744,7 +3841,7 @@ export component SftpPanel inherits Rectangle {
                                 // itself (#531). Both paths ask for confirmation.
                                 SftpMenuItem {
                                     label: root.menu-on-selection ? @tr("Delete checked items") : @tr("Delete");
-                                    tint: #d86c6c;
+                                    tint: Theme.danger;
                                     enabled: root.menu-target != "";
                                     clicked => {
                                         if (root.menu-on-selection) {
@@ -3819,7 +3916,7 @@ export component SftpPanel inherits Rectangle {
                             y: root.submenu-y;
                             width: root.submenu-width;
                             height: 2 * 27px + 8px;
-                            background: Theme.popup-bg;
+                            background: Theme.menu-bg;
                             border-radius: Theme.radius-sm;
                             border-width: 1px;
                             border-color: Theme.border-strong;
@@ -3854,7 +3951,7 @@ export component SftpPanel inherits Rectangle {
                             y: root.submenu-y;
                             width: root.submenu-width;
                             height: max(1, root.transfer-targets.length) * 27px + 8px;
-                            background: Theme.popup-bg;
+                            background: Theme.menu-bg;
                             border-radius: Theme.radius-sm;
                             border-width: 1px;
                             border-color: Theme.border-strong;
@@ -4008,11 +4105,11 @@ export component SftpPanel inherits Rectangle {
                     for tun in root.tunnels : Rectangle {
                         height: 34px;
                         border-radius: Theme.radius-sm;
-                        background: tunnel-row-ta.has-hover ? Theme.bg-hover : Theme.bg-root.with-alpha(0.42);
+                        background: tunnel-row-ta.has-hover ? Theme.bg-hover : Theme.bg-root;
                         tunnel-row-ta := TouchArea {}
                         HorizontalLayout {
                             padding-left: 8px; padding-right: 8px; spacing: 8px;
-                            Text { text: tun.active ? "●" : "○"; color: tun.active ? #28c76f : Theme.text-muted; width: 14px; font-size: Theme.fs-sm; vertical-alignment: center; horizontal-alignment: center; }
+                            Text { text: tun.active ? "●" : "○"; color: tun.active ? Theme.success : Theme.text-muted; width: 14px; font-size: Theme.fs-sm; vertical-alignment: center; horizontal-alignment: center; }
                             Text { text: tun.kind == "dynamic" ? "-D" : (tun.kind == "remote" ? "-R" : "-L"); color: Theme.text-muted; width: 28px; font-size: Theme.fs-sm; vertical-alignment: center; horizontal-alignment: center; }
                             Text { text: tun.name; color: Theme.text-primary; width: 120px; font-size: Theme.fs-sm; overflow: elide; vertical-alignment: center; }
                             Text { text: tun.bind + (tun.target != "" ? " → " + tun.target : ""); color: Theme.text-secondary; horizontal-stretch: 1; font-size: Theme.fs-xs; overflow: elide; vertical-alignment: center; }

@@ -213,7 +213,7 @@ impl UdpTunnel {
                 }
             };
             if !alive {
-                down_task.store(true, Ordering::SeqCst);
+                down_task.store(true, Ordering::Release);
             }
         });
         runtime.spawn(async move {
@@ -246,7 +246,7 @@ impl UdpTunnel {
     /// exits because the sideband died (or its write pump did). An idle tunnel
     /// keeps the flag clear, so this is a death signal, not a silence one.
     pub(crate) fn is_disconnected(&self) -> bool {
-        self.down.load(Ordering::SeqCst)
+        self.down.load(Ordering::Acquire)
     }
 
     /// Cumulative tunnel counters for the session-side heartbeat: payloads and
@@ -258,7 +258,7 @@ impl UdpTunnel {
             self.rx_bytes.load(Ordering::Relaxed),
             self.tx_replies.load(Ordering::Relaxed),
             self.last_rx_ms.load(Ordering::Relaxed),
-            self.down.load(Ordering::SeqCst),
+            self.down.load(Ordering::Acquire),
         )
     }
 
@@ -279,7 +279,7 @@ impl UdpTunnel {
                     // The write pump exited with the receiver dropped: the
                     // sideband is over, so say so now instead of waiting for
                     // the pull task to notice it separately.
-                    self.down.store(true, Ordering::SeqCst);
+                    self.down.store(true, Ordering::Release);
                     tracing::warn!("rdp-udp: reply dropped, the sideband is down");
                 }
             }

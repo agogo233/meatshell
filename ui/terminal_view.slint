@@ -849,6 +849,18 @@ export component TerminalView inherits Rectangle {
     // Enter runs history-view[history-selected].
     property <int> history-selected: 0;
     callback run-command(string /* cmd */, bool /* to-all */);
+    // Remote path picker (#251): browse the session's folders and insert a path
+    // into the command input.
+    in property <bool> picker-open: false;
+    in property <string> picker-path;
+    in property <[SftpEntry]> picker-entries;
+    in property <bool> picker-loading;
+    in property <string> picker-message;
+    in property <string> picker-insert;
+    in property <int> picker-insert-sequence;
+    callback pick-remote-path();
+    callback pick-remote-entry(string /* path */, bool /* is-dir */);
+    callback close-picker();
     callback manage-quick-commands();          // open the add/edit/delete dialog
     callback quick-dock-drag-move(length, length);
     callback quick-dock-drag-end();
@@ -1002,6 +1014,10 @@ export component TerminalView inherits Rectangle {
     callback select-clear();                // drop the local selection, no copy (#542)
     callback select-word(int, int);         // double-click word → select + copy (#287)
     callback select-autoscroll(int);        // auto-scroll while dragging past edge (dir: -1 up / +1 down)
+    // Focus in/out, for programs that asked with DECSET ?1004 (vim, tmux,
+    // neovim). Rust only forwards it while the mode is on, and only for a
+    // focused, visible terminal.
+    callback terminal-focus(bool /* focused */);
 
     // Right-click context-menu anchor + find-bar visibility (private UI state).
     property <length> ctx-x;
@@ -1040,6 +1056,17 @@ export component TerminalView inherits Rectangle {
                 cmd-input.text = root.quick-external-command;
                 cmd-input.focus();
             }
+        }
+    }
+
+    // A picked remote path lands in the command input; the sequence makes one
+    // pick one insertion even when the same path is chosen twice (#251).
+    changed picker-insert-sequence => {
+        if (root.picker-insert != "") {
+            cmd-input.text = cmd-input.text == ""
+                ? root.picker-insert
+                : cmd-input.text + " " + root.picker-insert;
+            cmd-input.focus();
         }
     }
 
@@ -1147,6 +1174,14 @@ export component TerminalView inherits Rectangle {
                 root.terminal-resize(root.term-cols, root.term-rows);
             }
         }
+        root.terminal-focus(self.visible && Theme.window-focused);
+    }
+    // DECSET ?1004 focus reporting: tell the program when the window loses or
+    // regains keyboard focus, as xterm does. Mirrored through a local binding
+    // because `changed` cannot watch a qualified global property.
+    property <bool> window-has-focus: Theme.window-focused;
+    changed window-has-focus => {
+        root.terminal-focus(root.visible && self.window-has-focus);
     }
 
     focus-defer-timer := Timer {
@@ -1309,13 +1344,15 @@ export component TerminalView inherits Rectangle {
                             background: Theme.term-selection;
                         }
 
-                        // Search-match highlights (behind the text).
+                        // Search-match highlights (behind the text). The fill
+                        // follows the dark/light mode and the wallpaper (see
+                        // Theme.find-fill).
                         for m in root.find-matches : Rectangle {
                             x: m.col * root.cell-w;
                             y: m.row * root.cell-h;
                             width: m.len * root.cell-w;
                             height: root.cell-h;
-                            background: Theme.warning.with-alpha(0.45);
+                            background: Theme.find-fill;
                             border-radius: 2px;
                         }
                         // The current match stands out from the others (#535).
@@ -1324,7 +1361,7 @@ export component TerminalView inherits Rectangle {
                             y: root.find-current.row * root.cell-h;
                             width: root.find-current.len * root.cell-w;
                             height: root.cell-h;
-                            background: Theme.warning.with-alpha(0.85);
+                            background: Theme.find-current-fill;
                             border-width: 1px;
                             border-color: Theme.warning;
                             border-radius: 2px;
@@ -1469,7 +1506,16 @@ export component TerminalView inherits Rectangle {
                                 if (ev.kind == PointerEventKind.down) {
                                     ime-input.focus();
                                     if (ev.button == PointerEventButton.right) {
-                                        if (root.mouse-tracked && !ev.modifiers.shift) {
+                                        if (root.right-click-copy && !ev.modifiers.shift) {
+                                            // Opt-in right-click copy/paste takes precedence over
+                                            // remote mouse reporting (e.g. Vim's default `mouse=a`),
+                                            // so right-click still pastes inside Vim. Shift+right-click
+                                            // opens the context menu as documented in Settings.
+                                            if !root.right-click-copy-selection() {
+                                                root.paste-from-clipboard();
+                                                ime-input.focus();
+                                            }
+                                        } else if (root.mouse-tracked && !ev.modifiers.shift) {
                                             // Mouse-tracking TUI (Herdr, mc, vim with mouse=a): the right
                                             // button is the program's, not ours (#603). Shift+right-click
                                             // still opens our menu, as in xterm.
@@ -1477,8 +1523,6 @@ export component TerminalView inherits Rectangle {
                                             root.terminal-mouse(0, 2,
                                                 floor(self.mouse-y / root.cell-h),
                                                 floor(self.mouse-x / root.cell-w));
-                                        } else if root.right-click-copy && !ev.modifiers.shift {
-                                            if !root.right-click-copy-selection() { root.paste-from-clipboard(); }
                                         } else {
                                             root.ctx-x = self.mouse-x;
                                             root.ctx-y = self.mouse-y;
@@ -1644,7 +1688,7 @@ export component TerminalView inherits Rectangle {
                                 : max(0px, root.hint-row * root.cell-h - self.height);
                             width: max(140px, hint-list.preferred-width + 20px);
                             height: root.hint-items.length * 22px + 8px;
-                            background: Theme.popup-bg;
+                            background: Theme.menu-bg;
                             border-radius: Theme.radius-sm;
                             border-width: 1px;
                             border-color: Theme.border-strong;
@@ -1695,7 +1739,7 @@ export component TerminalView inherits Rectangle {
                                 : max(0px, root.cursor-row * root.cell-h - self.height);
                             width: 252px;
                             height: auth-list.preferred-height;
-                            background: Theme.popup-bg;
+                            background: Theme.menu-bg;
                             border-radius: Theme.radius-md;
                             border-width: 1px;
                             border-color: Theme.border-strong;
@@ -1791,7 +1835,7 @@ export component TerminalView inherits Rectangle {
                             width: root.has-selection ? 168px : 132px;
                             height: ctx-vl.preferred-height;
                             Rectangle {
-                                background: Theme.popup-bg;
+                                background: Theme.menu-bg;
                                 border-radius: Theme.radius-sm;
                                 border-width: 1px;
                                 border-color: Theme.border-strong;
@@ -1972,6 +2016,26 @@ export component TerminalView inherits Rectangle {
                         // Clipboard access on Windows can deliver WM_KILLFOCUS.
                         // Restore focus explicitly so the cursor keeps blinking.
                         ime-input.focus();
+                        accept
+                    // ── macOS ⌘ cursor jumps ───────────────────────────────
+                    // ⌘←/⌘→ are the line-start / line-end gesture. Send Home
+                    // and End themselves and let Rust encode them from the
+                    // session's terminfo (khome/kend), so the program gets
+                    // exactly the sequence its terminal description names.
+                    // ⌘⌫ kills back to the start of the line: readline's
+                    // Ctrl+U (zsh/bash emacs mode, vim insert mode).
+                    } else if (Theme.is-mac && event.modifiers.control
+                            && !event.modifiers.meta && !event.modifiers.alt
+                            && !event.modifiers.shift
+                            && (event.text == Key.LeftArrow || event.text == Key.RightArrow)) {
+                        root.send-key(event.text == Key.LeftArrow ? Key.Home : Key.End,
+                                      false, false, false);
+                        accept
+                    } else if (Theme.is-mac && event.modifiers.control
+                            && !event.modifiers.meta && !event.modifiers.alt
+                            && !event.modifiers.shift && !root.is-alt-screen
+                            && event.text == Key.Backspace) {
+                        root.send-key("u", true, false, false);
                         accept
                     // ── macOS: swallow any other ⌘ combo (control == Cmd here) so it
                     // isn't typed into the shell as a literal character. ──
@@ -2241,9 +2305,13 @@ export component TerminalView inherits Rectangle {
 
             // Outside-click backdrop: covers the terminal above so clicking
             // anywhere out of an open popup dismisses it.
-            if root.quick-open || root.history-open : TouchArea {
+            if root.quick-open || root.history-open || root.picker-open : TouchArea {
                 x: 0; y: -2000px; width: parent.width; height: 2000px;
-                clicked => { root.quick-open = false; root.history-open = false; }
+                clicked => {
+                    root.quick-open = false;
+                    root.history-open = false;
+                    if (root.picker-open) { root.close-picker(); }
+                }
             }
 
             HorizontalLayout {
@@ -2465,6 +2533,24 @@ export component TerminalView inherits Rectangle {
                            font-size: Theme.fs-md; horizontal-alignment: center; vertical-alignment: center; }
                 }
 
+                // Remote path picker (#251): insert a path from the session's
+                // folders into the command input.
+                Rectangle {
+                    width: 28px;
+                    border-radius: Theme.radius-sm;
+                    background: pick-ta.has-hover || root.picker-open ? Theme.bg-hover : Theme.bg-elevated;
+                    pick-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.quick-open = false;
+                            root.history-open = false;
+                            root.pick-remote-path();
+                        }
+                    }
+                    Text { text: "\u{E2C7}"; font-family: "Material Icons"; color: Theme.text-secondary;
+                           font-size: Theme.fs-md; horizontal-alignment: center; vertical-alignment: center; }
+                }
+
                 // Send-to-all toggle.
                 Rectangle {
                     width: all-row.preferred-width + 14px;
@@ -2502,6 +2588,142 @@ export component TerminalView inherits Rectangle {
                         alignment: center;
                         Text { text: @tr("Send"); color: #ffffff; font-size: Theme.fs-sm;
                                vertical-alignment: center; }
+                    }
+                }
+            }
+
+            // --- Remote path picker (opens upward) (#251) --------------------
+            if root.picker-open : Rectangle {
+                x: 8px;
+                width: 420px;
+                height: min(320px, picker-body.preferred-height + 8px);
+                y: -self.height - 2px;
+                background: Theme.popup-bg;
+                border-radius: Theme.radius-md;
+                border-width: 1px;
+                border-color: Theme.border-strong;
+                drop-shadow-blur: 16px;
+                drop-shadow-color: #00000070;
+                TouchArea {}  // swallow clicks
+                picker-body := VerticalLayout {
+                    padding: 6px;
+                    spacing: 4px;
+                    // Header: current folder, up one level, use it, close.
+                    HorizontalLayout {
+                        spacing: 6px;
+                        padding-left: 4px;
+                        padding-right: 4px;
+                        Text {
+                            text: root.picker-path;
+                            color: Theme.text-secondary;
+                            font-size: Theme.fs-xs;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        Rectangle {
+                            width: pick-up-row.preferred-width + 12px;
+                            border-radius: Theme.radius-sm;
+                            background: pick-up-ta.has-hover ? Theme.bg-hover : transparent;
+                            pick-up-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.pick-remote-entry("..", true); }
+                            }
+                            pick-up-row := Text {
+                                text: @tr("Up");
+                                color: Theme.text-primary;
+                                font-size: Theme.fs-xs;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Rectangle {
+                            width: pick-use-row.preferred-width + 12px;
+                            border-radius: Theme.radius-sm;
+                            background: pick-use-ta.has-hover ? Theme.bg-hover : transparent;
+                            pick-use-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.pick-remote-entry(root.picker-path, false); }
+                            }
+                            pick-use-row := Text {
+                                text: @tr("Use this folder");
+                                color: Theme.text-primary;
+                                font-size: Theme.fs-xs;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Rectangle {
+                            width: 22px;
+                            border-radius: Theme.radius-sm;
+                            background: pick-close-ta.has-hover ? Theme.bg-hover : transparent;
+                            pick-close-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.close-picker(); }
+                            }
+                            Text {
+                                text: "\u{E5CD}";
+                                font-family: "Material Icons";
+                                color: Theme.text-secondary;
+                                font-size: Theme.fs-sm;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    if root.picker-loading : Text {
+                        text: @tr("Loading...");
+                        color: Theme.text-muted;
+                        font-size: Theme.fs-xs;
+                        height: 28px;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+                    if !root.picker-loading && root.picker-message != "" : Text {
+                        text: root.picker-message;
+                        color: Theme.text-muted;
+                        font-size: Theme.fs-xs;
+                        height: 28px;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    if root.picker-entries.length > 0 : Flickable {
+                        vertical-stretch: 1;
+                        content-width: self.width;
+                        content-height: max(self.height, picker-list.preferred-height);
+                        picker-list := VerticalLayout {
+                            alignment: start;
+                            for entry in root.picker-entries : Rectangle {
+                                height: 28px;
+                                border-radius: Theme.radius-sm;
+                                background: picker-row-ta.has-hover ? Theme.bg-hover : transparent;
+                                picker-row-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.pick-remote-entry(entry.full-path, entry.is-dir); }
+                                }
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 6px;
+                                    Text {
+                                        text: entry.is-dir ? "\u{E2C7}" : "\u{E8A5}";
+                                        font-family: "Material Icons";
+                                        color: Theme.text-secondary;
+                                        font-size: Theme.fs-sm;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: entry.is-dir ? entry.name + "/" : entry.name;
+                                        color: Theme.text-primary;
+                                        font-size: Theme.fs-sm;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2571,7 +2793,7 @@ export component TerminalView inherits Rectangle {
                                     x: gmx; y: gmy; width: 150px;
                                     height: (q.orig-index == -1 ? 3 : 2) * 30px + 9px;
                                     Rectangle {
-                                        background: Theme.popup-bg; border-radius: Theme.radius-sm;
+                                        background: Theme.menu-bg; border-radius: Theme.radius-sm;
                                         border-width: 1px; border-color: Theme.border-strong;
                                         drop-shadow-blur: 10px; drop-shadow-color: #00000050;
                                         VerticalLayout {
@@ -2583,11 +2805,11 @@ export component TerminalView inherits Rectangle {
                                                     Text { text: "\u{E3C9}"; font-family: "Material Icons"; color: Theme.text-secondary; font-size: Theme.fs-sm; vertical-alignment: center; }
                                                     Text { text: @tr("Rename group"); color: Theme.text-primary; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; } } }
                                             if q.orig-index == -1 : Rectangle { height: 30px; border-radius: Theme.radius-sm;
-                                                background: pg-del-ta.has-hover ? #cc333320 : transparent;
+                                                background: pg-del-ta.has-hover ? Theme.danger.with-alpha(0.16) : transparent;
                                                 pg-del-ta := TouchArea { mouse-cursor: pointer; clicked => { root.delete-quick-group(q.group); } }
                                                 HorizontalLayout { padding-left: 10px; spacing: 8px;
-                                                    Text { text: "\u{E872}"; font-family: "Material Icons"; color: #cc3333; font-size: Theme.fs-sm; vertical-alignment: center; }
-                                                    Text { text: @tr("Delete group"); color: #cc3333; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; } } }
+                                                    Text { text: "\u{E872}"; font-family: "Material Icons"; color: Theme.danger; font-size: Theme.fs-sm; vertical-alignment: center; }
+                                                    Text { text: @tr("Delete group"); color: Theme.danger; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; } } }
                                             Rectangle { height: 30px; border-radius: Theme.radius-sm;
                                                 background: pg-new-ta.has-hover ? Theme.bg-hover : transparent;
                                                 pg-new-ta := TouchArea { mouse-cursor: pointer; clicked => { root.new-quick-group(); } }
@@ -2643,7 +2865,7 @@ export component TerminalView inherits Rectangle {
                                     x: ctx-x; y: ctx-y; width: 160px;
                                     height: qpop-ctx-vl.preferred-height;
                                     Rectangle {
-                                        background: Theme.popup-bg; border-radius: Theme.radius-sm;
+                                        background: Theme.menu-bg; border-radius: Theme.radius-sm;
                                         border-width: 1px; border-color: Theme.border-strong;
                                         drop-shadow-blur: 10px; drop-shadow-color: #00000050;
                                         qpop-ctx-vl := VerticalLayout {
@@ -2661,11 +2883,11 @@ export component TerminalView inherits Rectangle {
                                                     Text { text: "\u{E14D}"; font-family: "Material Icons"; color: Theme.text-secondary; font-size: Theme.fs-sm; vertical-alignment: center; }
                                                     Text { text: @tr("Duplicate"); color: Theme.text-primary; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; } } }
                                             Rectangle { height: 28px; border-radius: Theme.radius-sm;
-                                                background: pi-del-ta.has-hover ? #cc333320 : transparent;
+                                                background: pi-del-ta.has-hover ? Theme.danger.with-alpha(0.16) : transparent;
                                                 pi-del-ta := TouchArea { mouse-cursor: pointer; clicked => { root.delete-quick-command(q.orig-index); } }
                                                 HorizontalLayout { padding-left: 10px; spacing: 8px;
-                                                    Text { text: "\u{E872}"; font-family: "Material Icons"; color: #cc3333; font-size: Theme.fs-sm; vertical-alignment: center; }
-                                                    Text { text: @tr("Delete"); color: #cc3333; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; } } }
+                                                    Text { text: "\u{E872}"; font-family: "Material Icons"; color: Theme.danger; font-size: Theme.fs-sm; vertical-alignment: center; }
+                                                    Text { text: @tr("Delete"); color: Theme.danger; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; } } }
                                             Rectangle { height: 1px; background: Theme.border-subtle; }
                                             HorizontalLayout { padding-left: 10px; padding-top: 2px; spacing: 6px;
                                                 Text { text: "\u{E2C7}"; font-family: "Material Icons"; color: Theme.text-muted; font-size: Theme.fs-xs; vertical-alignment: center; }

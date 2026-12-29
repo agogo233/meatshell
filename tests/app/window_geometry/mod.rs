@@ -1,5 +1,6 @@
 use super::{
-    maximized_geometry_needs_repair, saved_position_plausible, window_rect_visible_on_any_monitor,
+    compute_clamped_window_size, maximized_geometry_needs_repair, saved_position_plausible,
+    window_rect_visible_on_any_monitor,
 };
 
 #[test]
@@ -77,4 +78,33 @@ fn absurd_saved_position_is_not_plausible() {
     assert!(!saved_position_plausible(1.0e7, 0.0));
     assert!(!saved_position_plausible(f32::NAN, 0.0));
     assert!(!saved_position_plausible(f32::INFINITY, 0.0));
+}
+
+#[test]
+fn clamps_saved_window_size_to_hidpi_monitor_bounds() {
+    // 2560x1440 at 1.5x fractional scaling → ~1706.67x960 logical px
+    let mon = Some((2560.0 / 1.5, 1440.0 / 1.5));
+    assert_eq!(
+        compute_clamped_window_size(1180.0, 760.0, mon),
+        (1180.0, 760.0)
+    );
+    let (cw, ch) = compute_clamped_window_size(1900.0, 1050.0, mon);
+    assert!((cw - (2560.0 / 1.5 - 16.0)).abs() < 0.01);
+    assert!((ch - (960.0 - 16.0)).abs() < 0.01);
+    assert_eq!(
+        compute_clamped_window_size(400.0, 240.0, mon),
+        (720.0, 420.0)
+    );
+}
+
+#[test]
+fn clamps_saved_window_size_when_wayland_monitor_not_yet_known() {
+    assert_eq!(
+        compute_clamped_window_size(1200.0, 800.0, None),
+        (1200.0, 800.0)
+    );
+    assert_eq!(
+        compute_clamped_window_size(320.0, 200.0, None),
+        (720.0, 420.0)
+    );
 }

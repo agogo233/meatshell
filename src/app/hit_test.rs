@@ -215,8 +215,14 @@ pub(crate) fn app_content_area(win: &AppWindow) -> LogicalRect {
     }
 
     let side_dock = win.get_sidebar_dock().to_string();
+    // An expanded SFTP panel taking over the collapsed resource panel's column
+    // removes that 36px strip band (#616).
+    let sftp_took_over = matches!(
+        super::panes::sftp_merge_state(win),
+        Some((edge, false)) if edge == side_dock
+    );
     let side_take = if win.get_sidebar_collapsed() {
-        36.0
+        if sftp_took_over { 0.0 } else { 36.0 }
     } else if side_dock == "left" || side_dock == "right" {
         win.get_sidebar_width() + 4.0
     } else {

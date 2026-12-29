@@ -1,7 +1,9 @@
+mod backup;
 mod config_file;
 mod config_store;
 mod credential;
 mod dock_stack;
+mod launcher_override;
 mod local_places;
 mod quick_command;
 mod recent_connections;
@@ -9,10 +11,12 @@ mod secret;
 mod session;
 mod sftp_places;
 
+pub(crate) use backup::*;
 pub(crate) use config_file::*;
 pub(crate) use config_store::*;
 pub(crate) use credential::*;
 pub(crate) use dock_stack::*;
+pub(crate) use launcher_override::*;
 pub(crate) use local_places::*;
 pub(crate) use quick_command::*;
 pub(crate) use recent_connections::*;

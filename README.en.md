@@ -43,6 +43,8 @@ Every `v*` tag triggers a GitHub Actions build that produces native binaries for
 
 Download `meatshell-windows-x86_64-portable.zip`, unzip, and run `meatshell.exe`.
 
+Requires **Windows 10 (1607) or newer, including Windows Server 2016+**. Windows 8.1 / Server 2012 R2 lack `SystemParametersInfoForDpi` (introduced in Windows 10 1607), which the GUI stack imports, so launching shows "entry point not found"; that is a missing system API rather than a broken download, and upgrading the OS fixes it. The MSI installer refuses to install on those systems and explains why.
+
 ### Linux
 
 ```bash
@@ -116,7 +118,7 @@ open /Applications/meatshell.app
   - The connected session's Tunnels panel can add, stop, restart, and delete forwards. Rules can be saved to the SSH session with optional automatic startup on reconnect.
 - [x] System tray: closing the main window keeps sessions running; restore or create a window from the tray, or choose Quit to exit.
 - [x] Quick commands + command box (broadcast to all sessions) + command history
-- [x] Serial / Telnet sessions
+- [x] Serial / Telnet sessions; right-click a serial tab to release the port without losing its scrollback, then reconnect with the original settings
 - [x] RDP remote desktop: stores host / port / user / password / domain with a resolution choice (full screen / common sizes / custom) and hands the session to a remote desktop client (`mstsc` on Windows; FreeRDP's `xfreerdp3` / `xfreerdp` on Linux / macOS — install it yourself, or use the Flatpak build, which bundles it)
   - On Linux / macOS, each RDP session can select certificate policy, network profile, sound, clipboard, GFX, and legacy TLS compatibility. Advanced arguments accept one native FreeRDP argument per line (for example `/bpp:24` or `/drive:share,/tmp/path`) or supported aliases such as `network=lan`, `sound=on`, `网络=局域网`, and `音频=开`. Preview shows the final argument list without the saved password. Host, identity, certificate, and display switches cannot be overridden there; passwords stay on stdin. These FreeRDP options do not apply to Windows `mstsc`.
 - [x] Outbound proxy (SOCKS5 / HTTP)

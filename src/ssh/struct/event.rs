@@ -29,6 +29,12 @@ pub enum SessionEvent {
     Status(String),
     /// A chunk of stdout/stderr output from the remote shell.
     Output(String),
+    /// Fence emitted by a session worker right after writing an interrupt
+    /// (`Ctrl+C`, `0x03`) to the PTY. Output queued before this fence belongs to
+    /// an earlier epoch, so any terminal-query reply (`CSI 6n` CPR, etc.)
+    /// produced from that pre-interrupt output is dropped instead of being sent
+    /// after `0x03` and echoed by the shell.
+    InterruptEpoch(u64),
     /// Connection is up.
     Connected,
     /// Connection closed (either cleanly or after an error).
@@ -130,6 +136,12 @@ pub enum SessionEvent {
     SftpDirPeek {
         path: String,
         names: Vec<String>,
+    },
+    /// A folder listing for the command bar's path picker (#251). Like a peek
+    /// this never navigates the panel or touches its tree.
+    SftpPickerEntries {
+        path: String,
+        entries: Vec<RemoteEntry>,
     },
     /// Free-form SFTP status message (progress, errors, etc.).
     SftpStatus(String),

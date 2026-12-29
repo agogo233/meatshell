@@ -1076,6 +1076,29 @@ pub(crate) fn wire_session_callbacks(
             SharedString::new()
         });
     }
+    // Move a folder up / down among its siblings (#654).
+    {
+        let weak = window.as_weak();
+        let store = store.clone();
+        let sessions_model = sessions_model.clone();
+        let registry = registry.clone();
+        window.on_move_group(move |group: SharedString, dir: i32| {
+            {
+                let mut s = store.borrow_mut();
+                if !s.move_session_group(group.as_str(), dir as isize) {
+                    return;
+                }
+                if let Err(err) = s.save() {
+                    tracing::warn!("failed to save config: {err:#}");
+                }
+            }
+            sync_sessions_for_window(&weak, &store.borrow(), &sessions_model);
+            registry.broadcast_config_changed();
+            if let Some(w) = weak.upgrade() {
+                let _ = w.get_sessions();
+            }
+        });
+    }
     // Group delete (#41) — UI only offers this on empty groups.
     {
         let weak = window.as_weak();
@@ -1809,6 +1832,65 @@ pub(crate) fn wire_session_callbacks(
         });
     }
 
+    // ── Agent working-folder picker ────────────────────────────────────────
+    // Clicking a detected agent asks where it should start. `pending_agent`
+    // holds the id while the picker is open; confirming stores the chosen
+    // folder in `approved_dir` and dispatches connect-session again, which then
+    // starts the agent there. Cancelling drops the pending id.
+    let pending_agent: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let approved_dir: Rc<RefCell<Option<(String, String)>>> = Rc::new(RefCell::new(None));
+    {
+        let weak = window.as_weak();
+        let pending = pending_agent.clone();
+        window.on_agent_dir_cancel(move || {
+            pending.borrow_mut().take();
+            if let Some(w) = weak.upgrade() {
+                w.set_agent_dir_open(false);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        window.on_agent_dir_browse(move || {
+            let Some(folder) = DialogOwner::of_weak(&weak).file().pick_folder() else {
+                return;
+            };
+            if let Some(w) = weak.upgrade() {
+                w.set_agent_dir_current(folder.to_string_lossy().to_string().into());
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let store = store.clone();
+        let registry = registry.clone();
+        let pending = pending_agent.clone();
+        let approved = approved_dir.clone();
+        window.on_agent_dir_confirm(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let dir = w.get_agent_dir_current().to_string();
+            let Some(id) = pending.borrow_mut().take() else {
+                w.set_agent_dir_open(false);
+                return;
+            };
+            w.set_agent_dir_open(false);
+            // Only a real folder is worth remembering: an empty path means the
+            // user's home, which is what a shell opens in anyway.
+            let recorded = !dir.trim().is_empty();
+            if recorded {
+                let mut s = store.borrow_mut();
+                s.record_agent_directory(&id, &dir);
+                let _ = s.save();
+            }
+            // Settings › AI agents mirrors the popup's recorded folders.
+            if recorded {
+                registry.broadcast_config_changed();
+            }
+            *approved.borrow_mut() = Some((id.clone(), dir));
+            w.invoke_connect_session(id.into());
+        });
+    }
+
     // Connect session -> open a new terminal tab.
     {
         let weak = window.as_weak();
@@ -1834,15 +1916,29 @@ pub(crate) fn wire_session_callbacks(
         let connect_panes = panes_model.clone();
         let connect_splitters = splitters_model.clone();
         let connect_rdp = rdp.clone();
+        let pending_agent = pending_agent.clone();
+        let approved_dir = approved_dir.clone();
         let repeat_guard = RefCell::new(DoubleClickGuard::default());
         window.on_connect_session(move |id: SharedString| {
             let id = id.to_string();
+            // The second dispatch after the folder picker carries the folder
+            // the user chose; it must not be mistaken for a repeat click.
+            let from_picker = {
+                let approved = approved_dir.borrow();
+                matches!(approved.as_ref(), Some((agent, _)) if agent == &id)
+            };
+            let chosen_dir = if from_picker {
+                approved_dir.borrow_mut().take().map(|(_, dir)| dir)
+            } else {
+                None
+            };
             // A session row connects on every click release, so a double-click
             // arrives here twice: two tabs, or two stacked RDP windows that
             // kick each other off (#511). Only the first click connects.
-            if !repeat_guard
-                .borrow_mut()
-                .allow(&id, std::time::Instant::now())
+            if chosen_dir.is_none()
+                && !repeat_guard
+                    .borrow_mut()
+                    .allow(&id, std::time::Instant::now())
             {
                 return;
             }
@@ -1862,6 +1958,18 @@ pub(crate) fn wire_session_callbacks(
                     None => return,
                 }
             };
+            // A detected agent starts in the folder the picker returned; it was
+            // resolved above so an uninstalled agent is reported before asking.
+            if chosen_dir.is_none() && super::agents::is_detected_agent(&id) {
+                if let Some(w) = weak.upgrade() {
+                    super::agents::open_directory_picker(&w, &store.borrow(), &id);
+                    *pending_agent.borrow_mut() = Some(id);
+                }
+                return;
+            }
+            if let Some(dir) = chosen_dir {
+                session.local_working_dir = dir;
+            }
             // Recent connections (welcome page / empty main area). RDP counts
             // too: it is a connection, just in the system client's window.
             if let Some(w) = weak.upgrade() {
@@ -1967,6 +2075,8 @@ pub(crate) fn wire_session_callbacks(
                     user: session.user.clone(),
                     session_id: id.clone(),
                     state: 0,
+                    serial_session: (session.kind == SessionKind::Serial)
+                        .then(|| Arc::new(session.clone())),
                     is_local: session.kind == SessionKind::Local,
                     ..Default::default()
                 },
@@ -2116,6 +2226,15 @@ pub(crate) fn wire_session_callbacks(
                 },
                 sftp_suggest: empty_suggestions(),
                 sftp_local_suggest: empty_suggestions(),
+                picker_open: false,
+                picker_path: "/".into(),
+                picker_entries: ModelRc::from(std::rc::Rc::new(
+                    VecModel::<SftpEntry>::default(),
+                )),
+                picker_loading: false,
+                picker_message: "".into(),
+                picker_insert: "".into(),
+                picker_insert_sequence: 0,
                 font_size: 0,
                 tunnels: ModelRc::from(std::rc::Rc::new(VecModel::<TunnelInfo>::default())),
                 sftp_collapsed: !has_sftp || sftp_collapsed_default,
@@ -2182,6 +2301,9 @@ pub(crate) fn wire_session_callbacks(
                     sel_focus: None,
                     sel_ranges: Vec::new(),
                     mouse_tracked: false,
+                    focus_reporting: false,
+                    modify_other_keys: 0,
+                    key_caps: crate::terminal::terminal_key_caps(session.effective_term_type()),
                     history: VecDeque::new(),
                     prev: Vec::new(),
                     view_offset: 0,

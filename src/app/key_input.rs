@@ -6,13 +6,65 @@
 use crate::terminal::ScreenDims as _;
 use super::*;
 
+/// A command whose `#{name}` placeholders still need values (#251).
+struct PendingCommand {
+    tab_id: String,
+    command: String,
+    to_all: bool,
+    names: Vec<String>,
+}
+
+/// Encode and send one command-bar line to its target session(s), then record
+/// it in the command history.
+fn send_command_bar(
+    handles: &Rc<RefCell<HashMap<String, SessionHandle>>>,
+    bufs: &TermBuffers,
+    store: &Rc<RefCell<ConfigStore>>,
+    weak: &slint::Weak<AppWindow>,
+    tab_id: &str,
+    cmd: &str,
+    to_all: bool,
+) {
+    let (history_line, bytes) = encode_command_bar_input(cmd);
+    {
+        let h = handles.borrow();
+        // Each session decides how it wants the command: one that enabled
+        // bracketed paste gets the whole command as a single paste payload, so
+        // a heredoc or multi-line command cannot run halfway through.
+        // Send-to-all therefore encodes per target instead of reusing one byte
+        // string.
+        let send = |id: &str, handle: &SessionHandle| {
+            if terminal_uses_bracketed_paste(bufs, id) {
+                handle.send_raw(encode_command_bar_input_for(cmd, true).1);
+            } else {
+                handle.send_raw(bytes.clone());
+            }
+        };
+        if to_all {
+            for (id, handle) in h.iter() {
+                send(id, handle);
+            }
+        } else if let Some(handle) = h.get(tab_id) {
+            send(tab_id, handle);
+        }
+    }
+    if let Some(line) = history_line {
+        let mut s = store.borrow_mut();
+        s.push_command_history(line);
+        let _ = s.save();
+        if let Some(w) = weak.upgrade() {
+            w.set_command_history(history_model(&s));
+        }
+    }
+}
+
 pub(crate) fn wire_key_input(
     window: &AppWindow,
     handles: Rc<RefCell<HashMap<String, SessionHandle>>>,
     bufs: TermBuffers,
     last_term_size: Arc<Mutex<(u32, u32)>>,
     store: Rc<RefCell<ConfigStore>>,
-    ctx: ConnectCtx,
+    ctx: Rc<ConnectCtx>,
 ) {
     // Runtime SSH tunnel panel (#206). These tunnels live only for the active
     // connection; saved session configuration remains unchanged.
@@ -102,31 +154,86 @@ pub(crate) fn wire_key_input(
     // --- Command bar (#55): run command + quick-command management ---------
     {
         let handles_rc = handles.clone();
+        let bufs_rc = bufs.clone();
         let store_rc = store.clone();
         let weak = window.as_weak();
-        window.on_run_command(
-            move |tab_id: SharedString, cmd: SharedString, to_all: bool| {
-                let (history_line, bytes) = encode_command_bar_input(&cmd);
-                {
-                    let h = handles_rc.borrow();
-                    if to_all {
-                        for handle in h.values() {
-                            handle.send_raw(bytes.clone());
+        // A command carrying `#{name}` placeholders (#251) waits here while the
+        // parameter dialog collects the values.
+        let pending: Rc<RefCell<Option<PendingCommand>>> = Rc::new(RefCell::new(None));
+        {
+            let pending = pending.clone();
+            let handles_rc = handles_rc.clone();
+            let bufs_rc = bufs_rc.clone();
+            let store_rc = store_rc.clone();
+            let weak = weak.clone();
+            window.on_run_command(
+                move |tab_id: SharedString, cmd: SharedString, to_all: bool| {
+                    let names = placeholders(&cmd);
+                    if !names.is_empty() {
+                        if let Some(w) = weak.upgrade() {
+                            let label_row: Vec<SharedString> =
+                                names.iter().map(|name| name.as_str().into()).collect();
+                            let value_row: Vec<SharedString> =
+                                names.iter().map(|_| "".into()).collect();
+                            w.set_param_names(ModelRc::from(Rc::new(VecModel::from(label_row))));
+                            w.set_param_values(ModelRc::from(Rc::new(VecModel::from(value_row))));
+                            w.set_param_prompt_open(true);
                         }
-                    } else if let Some(handle) = h.get(tab_id.as_str()) {
-                        handle.send_raw(bytes);
+                        *pending.borrow_mut() = Some(PendingCommand {
+                            tab_id: tab_id.to_string(),
+                            command: cmd.to_string(),
+                            to_all,
+                            names,
+                        });
+                        return;
                     }
+                    send_command_bar(
+                        &handles_rc, &bufs_rc, &store_rc, &weak, tab_id.as_str(), &cmd, to_all,
+                    );
+                },
+            );
+        }
+        {
+            let pending = pending.clone();
+            let handles_rc = handles_rc.clone();
+            let bufs_rc = bufs_rc.clone();
+            let store_rc = store_rc.clone();
+            let weak = weak.clone();
+            window.on_submit_command_params(move |values: ModelRc<SharedString>| {
+                let Some(request) = pending.borrow_mut().take() else {
+                    return;
+                };
+                if let Some(w) = weak.upgrade() {
+                    w.set_param_prompt_open(false);
                 }
-                if let Some(line) = history_line {
-                    let mut s = store_rc.borrow_mut();
-                    s.push_command_history(line);
-                    let _ = s.save();
-                    if let Some(w) = weak.upgrade() {
-                        w.set_command_history(history_model(&s));
-                    }
+                let pairs: Vec<(String, String)> = request
+                    .names
+                    .iter()
+                    .cloned()
+                    .zip(values.iter().map(|value| value.to_string()))
+                    .collect();
+                let command = fill_placeholders(&request.command, &pairs);
+                send_command_bar(
+                    &handles_rc,
+                    &bufs_rc,
+                    &store_rc,
+                    &weak,
+                    &request.tab_id,
+                    &command,
+                    request.to_all,
+                );
+            });
+        }
+        {
+            let pending = pending.clone();
+            let weak = weak.clone();
+            window.on_cancel_command_params(move || {
+                pending.borrow_mut().take();
+                if let Some(w) = weak.upgrade() {
+                    w.set_param_prompt_open(false);
                 }
-            },
-        );
+            });
+        }
     }
     // Copy a history command to the clipboard (#96).
     {
@@ -593,25 +700,24 @@ pub(crate) fn wire_key_input(
             // ── Enter on a disconnected tab → reconnect in place (#79) ──────
             // FinalShell-style: the tab shows "连接已断开,按 Enter 重新连接";
             // pressing Enter re-spawns the shell + SFTP workers in the SAME tab
-            // with a fresh screen instead of forcing the user to open a new one.
+            // instead of forcing the user to open a new one. Serial keeps its screen.
             if key.as_str() == "\n" && !ctrl && !alt {
+                if reconnect_serial_tab(tab_id.as_str(), &ctx) {
+                    return;
+                }
                 let dead_session = {
                     let statuses = ctx.tab_statuses.lock().unwrap();
                     statuses
                         .get(tab_id.as_str())
-                        .filter(|st| st.state == 2)
+                        .filter(|st| st.state == 2 && st.serial_session.is_none())
                         .map(|st| st.session_id.clone())
                 };
                 if let Some(session_id) = dead_session {
                     let Some(session) = store.borrow().get(&session_id).cloned() else {
                         return;
                     };
-                    // Drop the dead shell/SFTP handles for this tab. Tell the
-                    // worker to stop instead of only dropping the sender: for a
-                    // serial tab that closes the COM port deterministically
-                    // *before* the replacement is spawned below, so the reopen
-                    // cannot fail with "port busy" and leave every later Enter
-                    // press retrying a reconnect that can never succeed (#619).
+                    // Tell the previous shell/SFTP workers to stop rather than
+                    // just dropping their senders, which can have other owners.
                     if let Some(handle) = ctx.handles.borrow_mut().remove(tab_id.as_str()) {
                         handle.close();
                     }
@@ -628,7 +734,7 @@ pub(crate) fn wire_key_input(
                             let is_alt = b.parser.screen().alternate_screen();
 
                             if is_alt {
-                                b.ingest("\x1b[?1049l".to_string().as_bytes());
+                                b.ingest_local(b"\x1b[?1049l");
                             }
 
                             let (rows, cols) = b.parser.screen().dims();
@@ -654,6 +760,8 @@ pub(crate) fn wire_key_input(
                             b.csi_pending = Vec::new();
                             b.charset = crate::terminal::CharsetTracker::default();
                             b.mouse_tracked = false;
+                            b.focus_reporting = false;
+                            b.modify_other_keys = 0;
 
                             b.parser = crate::terminal::vt_parser(rows, cols, 5000);
 
@@ -682,15 +790,26 @@ pub(crate) fn wire_key_input(
             // Check whether the remote PTY switched to application cursor mode
             // (DECCKM, set by nano/vim via \x1b[?1h). In that mode the terminal
             // must send \x1bOA/B/C/D instead of \x1b[A/B/C/D.
-            let app_cursor = if let Some(h) = term_buf(&bufs, tab_id.as_str()) {
-                let mut b = lock_or_recover(&h);
-                // Typing snaps the view back to the live bottom so the
-                // user always sees what they're entering.
-                b.view_offset = 0;
-                b.parser.screen().application_cursor()
-            } else {
-                false
-            };
+            let (app_cursor, alt_screen, extended_keys, key_caps) =
+                if let Some(h) = term_buf(&bufs, tab_id.as_str()) {
+                    let mut b = lock_or_recover(&h);
+                    // Typing snaps the view back to the live bottom so the
+                    // user always sees what they're entering.
+                    let cursor_row = b.parser.screen().cursor_position().0 as usize + b.view_offset;
+                    let rows = b.parser.screen().dims().0 as usize;
+                    if cursor_row >= rows {
+                        b.view_offset = 0;
+                    }
+                    let screen = b.parser.screen();
+                    (
+                        screen.application_cursor(),
+                        screen.alternate_screen(),
+                        b.modify_other_keys > 0,
+                        b.key_caps.clone(),
+                    )
+                } else {
+                    (false, false, false, crate::terminal::xterm_key_caps())
+                };
             // Never log the raw key string — it can be a password character
             // (#15). redact_key keeps control codes but masks printable text.
             tracing::debug!(
@@ -899,7 +1018,18 @@ pub(crate) fn wire_key_input(
             let bytes = if back_tab {
                 BACK_TAB_BYTES.to_vec()
             } else {
-                key_to_pty_bytes(key.as_str(), ctrl, alt, shift, app_cursor)
+                key_to_pty_bytes_with_modes(
+                    key.as_str(),
+                    ctrl,
+                    alt,
+                    shift,
+                    &KeyModes {
+                        app_cursor,
+                        alt_screen,
+                        extended_keys,
+                        caps: &key_caps,
+                    },
+                )
             };
             if cfg!(target_os = "macos")
                 && key_diag_enabled()
@@ -944,6 +1074,7 @@ pub(crate) fn wire_key_input(
                                 cleared_tabs.push(target_id.clone());
                             }
                         }
+                        prompt_hint::note_key(target_id, key.as_str(), ctrl, alt);
                         handle.send_raw(bytes.clone());
                     }
                 } else if let Some(handle) = h.get(tab_id.as_str()) {
@@ -955,6 +1086,7 @@ pub(crate) fn wire_key_input(
                             cleared_tabs.push(tab_id.to_string());
                         }
                     }
+                    prompt_hint::note_key(tab_id.as_str(), key.as_str(), ctrl, alt);
                     handle.send_raw(bytes);
                 }
                 // The `handles` borrow is dropped; refresh only the tabs
@@ -1675,6 +1807,31 @@ pub(crate) fn wire_key_input(
             });
             if let (Some(bytes), Some(h)) = (bytes, handles_wheel.borrow().get(&tid)) {
                 h.send_raw(bytes);
+            }
+        });
+    }
+
+    // Focus reporting (DECSET ?1004): programs such as vim, tmux and neovim
+    // ask to receive `CSI I` / `CSI O` when the terminal gains or loses focus.
+    // Only sent while the running program enabled the mode; a plain shell
+    // would get stray bytes.
+    {
+        let bufs_focus = bufs.clone();
+        let handles_focus = handles.clone();
+        window.on_terminal_focus(move |tab_id: SharedString, focused: bool| {
+            let tid = tab_id.to_string();
+            let wanted = term_buf(&bufs_focus, &tid)
+                .map(|h| h.lock().unwrap().focus_reporting)
+                .unwrap_or(false);
+            if !wanted {
+                return;
+            }
+            if let Some(h) = handles_focus.borrow().get(&tid) {
+                h.send_raw(if focused {
+                    b"\x1b[I".to_vec()
+                } else {
+                    b"\x1b[O".to_vec()
+                });
             }
         });
     }

@@ -1455,7 +1455,7 @@ mod tests {
     #[test]
     fn rdp_use_system_client_defaults_false_and_round_trips() {
         let legacy: Session = serde_json::from_str(
-            r#"{"id":"rdp-1","name":"Win","host":"10.0.0.1","port":3389,"user":"admin","kind":"rdp"}"#,
+            r#"{"id":"rdp-1","name":"Win","host":"10.0.0.1","port":3389,"user":"admin","auth":"password","kind":"rdp"}"#,
         )
         .unwrap();
         assert!(!legacy.rdp_use_system_client);

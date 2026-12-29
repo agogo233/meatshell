@@ -87,9 +87,10 @@ pub(super) fn apply_session_event_to_window(
         SessionEvent::Output(chunk) => {
             // Synthetic Output (disconnect hint, editor error, …) — rare, already
             // on the UI thread. Live shell output is ingested on the pump thread.
-            let _ = ingest_terminal_output(bufs, tab_id, chunk.as_bytes());
+            ingest_local_terminal_output(bufs, tab_id, chunk.as_bytes());
             request_tab_render_from_ui(win.as_weak(), tab_id, bufs, gates);
         }
+        SessionEvent::InterruptEpoch(_) => {}
         SessionEvent::Connected => {
             if win.get_active_tab_id().as_str() == tab_id {
                 collapse_home_after_connect(win);
@@ -112,6 +113,11 @@ pub(super) fn apply_session_event_to_window(
             // before the drop; history is only released when the tab itself
             // is closed (#f654b61). Append the reconnect hint below onto
             // what was already on screen.
+            let is_serial = statuses
+                .lock()
+                .unwrap()
+                .get(tab_id)
+                .is_some_and(|status| status.serial_session.is_some());
             if let Some(h) = crate::app::term_buf(bufs, tab_id) {
                 let mut b = lock_or_recover(&h);
                 if let Some(log) = b.session_log.as_mut() {
@@ -123,32 +129,37 @@ pub(super) fn apply_session_event_to_window(
                 // stack up ~20 MB each. Active tabs keep MAX_HISTORY.
                 b.trim_history(crate::terminal::DISCONNECTED_MAX_HISTORY);
             }
-            // Print the hint into the terminal itself (FinalShell-style), via a
-            // synthetic Output event so it reuses the normal render path (#79).
-            apply_session_event_to_window(
-                win,
-                editor,
-                window_id,
-                tab_id,
-                SessionEvent::Output(format!(
-                    "\r\n\x1b[31m{}\x1b[0m\r\n",
-                    crate::i18n::t(
-                        "连接已断开,按 Enter 重新连接",
-                        "Disconnected — press Enter to reconnect"
-                    )
-                )),
-                bufs,
-                gates,
-                statuses,
-                local,
-                local_net_hist,
-            );
+            // Keep a serial capture untouched, including its viewport. Report
+            // the disconnect in the status strip, not in the device's output.
+            if !is_serial {
+                // Print the hint into the terminal itself (FinalShell-style), via a
+                // synthetic Output event so it reuses the normal render path (#79).
+                apply_session_event_to_window(
+                    win,
+                    editor,
+                    window_id,
+                    tab_id,
+                    SessionEvent::Output(format!(
+                        "\r\n\x1b[31m{}\x1b[0m\r\n",
+                        crate::i18n::t(
+                            "连接已断开,按 Enter 重新连接",
+                            "Disconnected — press Enter to reconnect"
+                        )
+                    )),
+                    bufs,
+                    gates,
+                    statuses,
+                    local,
+                    local_net_hist,
+                );
+            }
             update_tab(&|t| t.connected = false);
             update_terminal(&|t| {
                 t.status = format!("{} — {reason}", crate::i18n::t("已断开", "Disconnected")).into()
             });
             if let Some(st) = lock_or_recover(&statuses).get_mut(tab_id) {
                 st.state = 2;
+                st.serial_stopping = false;
             }
             if win.get_active_tab_id().as_str() == tab_id
                 && (sidebar_updates_visible(win) || win.get_system_info_window_open())
@@ -344,6 +355,33 @@ pub(super) fn apply_session_event_to_window(
         SessionEvent::SftpDirPeek { path, names } => {
             // Path completion: only the popup changes; the panel stays put.
             update_terminal(&|t| apply_remote_peek(t, &path, &names));
+        }
+        SessionEvent::SftpPickerEntries { path, entries } => {
+            // Command-bar path picker (#251): only the picker's own state
+            // changes. A stale answer for a folder the user already left is
+            // dropped rather than replacing the folder now on screen.
+            let rows: Vec<SftpEntry> = entries
+                .iter()
+                .map(|e| SftpEntry {
+                    name: e.name.clone().into(),
+                    full_path: e.full_path.clone().into(),
+                    is_dir: e.is_dir,
+                    ..Default::default()
+                })
+                .collect();
+            let model = ModelRc::from(std::rc::Rc::new(VecModel::from(rows)));
+            update_terminal(&|t| {
+                if t.picker_path.as_str() != path.as_str() {
+                    return;
+                }
+                t.picker_entries = model.clone();
+                t.picker_loading = false;
+                t.picker_message = if model.row_count() == 0 {
+                    crate::i18n::t("空文件夹", "Empty folder").into()
+                } else {
+                    "".into()
+                };
+            });
         }
         SessionEvent::SftpStatus(msg) => {
             update_terminal(&|t| {

@@ -12,7 +12,9 @@ mod aux_windows;
 mod ai;
 mod ai_audit;
 mod ai_risk;
+mod backup;
 mod color_theme;
+mod command_template;
 mod completion;
 mod credentials;
 mod terminal_scheme;
@@ -92,6 +94,8 @@ use self::ai::*;
 use self::ai_audit::*;
 use self::ai_risk::*;
 use self::auth_dialogs::*;
+use self::aux_windows::*;
+use self::command_template::*;
 use self::completion::*;
 use self::editor_host::*;
 use self::editor_tabs::*;
@@ -212,8 +216,8 @@ use crate::ssh::{
 use crate::terminal::c0_letter_key_down;
 use crate::terminal::{
     bare_ctrl_marker_workaround_enabled, cell_prefix, clear_pending_paste, compile_output_rules,
-    encode_command_bar_input, encode_mouse_event, encode_pasted_text, is_back_tab,
-    is_terminal_interrupt, key_to_pty_bytes, mouse_report_code, paste_requires_large_review,
+    encode_command_bar_input, encode_command_bar_input_for, encode_mouse_event, encode_pasted_text, is_back_tab,
+    is_terminal_interrupt, key_to_pty_bytes_with_modes, mouse_report_code, paste_requires_large_review, KeyModes,
     should_drop_bare_ctrl_marker, store_pending_paste, take_pending_paste,
     terminal_uses_bracketed_paste, ActionLinkKind, CsiState, default_command, OutputHighlightPreset,
     PendingPaste, RenderGates, TabRenderGate, TermBuffer, TermBufferHandle, TermBuffers,
@@ -221,8 +225,9 @@ use crate::terminal::{
 };
 #[cfg(test)]
 use crate::terminal::{
-    build_row, highlight_plain_output, log_level_marker, normalize_pasted_newlines,
-    text_cell_width, vt_span_colors, CompiledOutputRule, HistLine, HistSpan, Line,
+    build_row, highlight_plain_output, key_to_pty_bytes, log_level_marker,
+    normalize_pasted_newlines, text_cell_width, vt_span_colors, CompiledOutputRule, HistLine,
+    HistSpan, Line,
 };
 #[cfg(any(target_os = "windows", test))]
 use crate::terminal::{windows_process_ctrl_release, CtrlKeySide};

@@ -89,6 +89,10 @@ export component ProcWindow inherits Window {
     in-out property <bool> wallpaper-frost <=> Theme.wallpaper-frost;
     in-out property <float> wallpaper-gap-dim <=> Theme.gap-dim;
     in-out property <bool> wallpaper-active <=> Theme.wallpaper-active;
+    // The shared background opacity (same value as the main window) so this
+    // window's pages follow the one "Wallpaper transparency" setting.
+    in-out property <float> wallpaper-overlay <=> Theme.panel-alpha;
+    in-out property <bool> opaque-popups <=> Theme.opaque-popups;
     in-out property <color> wp-accent <=> Theme.wp-accent;
     in-out property <color> wp-tint <=> Theme.wp-tint;
     in-out property <ThemePalette> theme-palette-dark <=> Theme.palette-dark;
@@ -523,7 +527,7 @@ export component ProcWindow inherits Window {
         width: 150px;
         height: 42px;
         Rectangle {
-            background: Theme.popup-bg;
+            background: Theme.menu-bg;
             border-radius: Theme.radius-sm;
             border-width: 1px;
             border-color: Theme.border-strong;

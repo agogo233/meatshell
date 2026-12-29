@@ -355,6 +355,8 @@ pub(super) fn sync_proc_theme(main: &AppWindow, proc: &ProcWindow) {
     proc.set_wallpaper_frost(main.get_wallpaper_frost());
     proc.set_wallpaper_gap_dim(main.get_wallpaper_gap_dim());
     proc.set_wallpaper_active(main.get_wallpaper_active());
+    proc.set_wallpaper_overlay(main.get_wallpaper_overlay());
+    proc.set_opaque_popups(main.get_opaque_popups());
     proc.set_wp_accent(main.get_wp_accent());
     proc.set_wp_tint(main.get_wp_tint());
     proc.set_theme_palette_dark(main.get_theme_palette_dark());
@@ -371,6 +373,8 @@ pub(super) fn sync_system_info_theme(main: &AppWindow, sys: &SystemInfoWindow) {
     sys.set_wallpaper_frost(main.get_wallpaper_frost());
     sys.set_wallpaper_gap_dim(main.get_wallpaper_gap_dim());
     sys.set_wallpaper_active(main.get_wallpaper_active());
+    sys.set_wallpaper_overlay(main.get_wallpaper_overlay());
+    sys.set_opaque_popups(main.get_opaque_popups());
     sys.set_wp_accent(main.get_wp_accent());
     sys.set_wp_tint(main.get_wp_tint());
     sys.set_theme_palette_dark(main.get_theme_palette_dark());
@@ -390,6 +394,8 @@ pub(super) fn sync_editor_theme(main: &AppWindow, editor: &EditorWindow) {
     editor.set_wallpaper_frost(main.get_wallpaper_frost());
     editor.set_wallpaper_gap_dim(main.get_wallpaper_gap_dim());
     editor.set_wallpaper_active(main.get_wallpaper_active());
+    editor.set_wallpaper_overlay(main.get_wallpaper_overlay());
+    editor.set_opaque_popups(main.get_opaque_popups());
     editor.set_wp_accent(main.get_wp_accent());
     editor.set_wp_tint(main.get_wp_tint());
     editor.set_theme_palette_dark(main.get_theme_palette_dark());

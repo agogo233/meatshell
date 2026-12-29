@@ -4481,7 +4481,7 @@ checksum = "7ebb8d8732c6a6df3d8f032a82911cfc747e00efb95cc46e8d0acd5b5b88570c"
 
 [[package]]
 name = "meatshell"
-version = "0.8.8"
+version = "0.8.9"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -4550,7 +4550,6 @@ dependencies = [
  "ssh-key",
  "sspi",
  "sysinfo",
- "thiserror 1.0.69",
  "tokio",
  "tokio-rustls",
  "tokio-socks",

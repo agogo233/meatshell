@@ -408,6 +408,15 @@ async fn open_auxiliary_channel(
     }
 }
 
+/// Budget for the whole shell probe: open the channel, exec, read the answer.
+/// The probe now follows the interactive shell (#644), but it still runs the
+/// user's shell start-up files, and on slow cloud hosts the old 1 s budget
+/// skipped shell integration for the whole session (#606). Hosts that answer
+/// promptly are not slowed down by this.
+const PROMPT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long to keep draining for CHANNEL_CLOSE once the answer has arrived.
+const PROMPT_PROBE_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// Read the probe's answer: `Some(Some(shell))` for bash / zsh, `Some(None)`
 /// for any other shell, `None` while the output is still inconclusive.
 fn prompt_setup_supported(probe_output: &str) -> Option<Option<PromptShell>> {
@@ -445,36 +454,48 @@ async fn read_prompt_probe(
 ) -> Option<PromptShell> {
     use futures::StreamExt;
 
-    // Keep the answer outside the timed future. Some servers reuse channel
-    // IDs aggressively, so still drain through CHANNEL_CLOSE (even after EOF)
-    // before opening the PTY, up to the original probe deadline.
+    // Some servers reuse channel IDs aggressively, so still drain through
+    // CHANNEL_CLOSE (even after EOF) before opening the PTY. Once the answer
+    // is known the close only gets a short grace period: the overall deadline
+    // is sized for a slow first exec (#606), not for a peer that never closes.
     let mut answer = None;
     let mut exec_rejected = false;
     let mut bytes_seen = 0usize;
-    let drain = async {
-        let mut messages = std::pin::pin!(messages);
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        while let Some(message) = messages.next().await {
-            // Stderr can arrive in the middle of a split stdout marker.
-            let (tail, data) = match message {
-                ChannelMsg::Data { data } => (&mut stdout, data),
-                ChannelMsg::ExtendedData { data, .. } => (&mut stderr, data),
-                // exec(true, ...) queues the request. Its reply arrives here.
-                ChannelMsg::Failure => {
-                    exec_rejected = true;
-                    continue;
-                }
-                ChannelMsg::Close => break,
-                _ => continue,
-            };
-            bytes_seen += data.len();
-            if !exec_rejected && answer.is_none() {
-                answer = feed_prompt_probe(tail, &data);
+    let mut timed_out = false;
+    let mut wait_until = deadline;
+    let mut messages = std::pin::pin!(messages);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    loop {
+        let message = match tokio::time::timeout_at(wait_until, messages.next()).await {
+            Ok(Some(message)) => message,
+            Ok(None) => break,
+            Err(_) => {
+                timed_out = true;
+                break;
+            }
+        };
+        // Stderr can arrive in the middle of a split stdout marker.
+        let (tail, data) = match message {
+            ChannelMsg::Data { data } => (&mut stdout, data),
+            ChannelMsg::ExtendedData { data, .. } => (&mut stderr, data),
+            // exec(true, ...) queues the request. Its reply arrives here.
+            ChannelMsg::Failure => {
+                exec_rejected = true;
+                continue;
+            }
+            ChannelMsg::Close => break,
+            _ => continue,
+        };
+        bytes_seen += data.len();
+        if !exec_rejected && answer.is_none() {
+            answer = feed_prompt_probe(tail, &data);
+            if answer.is_some() {
+                wait_until =
+                    deadline.min(tokio::time::Instant::now() + PROMPT_PROBE_CLOSE_GRACE);
             }
         }
-    };
-    let timed_out = tokio::time::timeout_at(deadline, drain).await.is_err();
+    }
     if exec_rejected {
         tracing::warn!(
             "[SESSION_START] id={session_id} stage=shell-probe reason=exec-rejected bytes={bytes_seen}"
@@ -512,7 +533,7 @@ async fn remote_supports_prompt_setup(
     handle: &Handle<ClientHandler>,
     session_id: &str,
 ) -> Option<PromptShell> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+    let deadline = tokio::time::Instant::now() + PROMPT_PROBE_TIMEOUT;
     let start = async {
         let channel = handle
             .channel_open_session()
@@ -2818,20 +2839,6 @@ async fn run_session(
         state: x11_state.clone(),
     };
 
-    // The integration body is Bash/Zsh-specific. Probe out-of-band before the
-    // interactive channel exists, so ash/dash/fish/unknown shells never receive
-    // (and therefore can never display or get stuck parsing) the setup command.
-    let prompt_shell = if session.disable_shell_integration {
-        tracing::info!(
-            "[SESSION_START] id={} stage=shell-probe reason=disabled-by-session",
-            session.id
-        );
-        None
-    } else {
-        remote_supports_prompt_setup(&handle, &session.id).await
-    };
-    let prompt_setup_supported = prompt_shell.is_some();
-
     // --- Shell channel --------------------------------------------------
     let mut channel = network_stage(
         &format!("open shell channel at {}:{}", session.host, session.port),
@@ -2863,6 +2870,48 @@ async fn run_session(
         channel.request_shell(true),
     )
     .await?;
+
+    // The integration body is Bash/Zsh-specific. Probe out-of-band on a
+    // separate exec channel, so ash/dash/fish/unknown shells never receive
+    // (and therefore can never display or get stuck parsing) the setup
+    // command. The interactive shell's own output waits in its channel.
+    //
+    // Only after the shell request (#644): sshd keeps the PAM login messages
+    // (Ubuntu / Debian's update-motd "system information" banner, last login)
+    // for the first session it starts and discards them once that session is
+    // running, but only a PTY shell prints them. A probe started first took
+    // the banner with it. sshd handles a connection's requests in order, so
+    // the shell request above is always the first session.
+    //
+    // The shell is read while the probe runs: russh hands each channel's
+    // messages over through a bounded queue, and a full one (a long login
+    // script) would stall the whole connection, the probe included. What
+    // arrives is kept in `shell_backlog`, which the main pump replays first.
+    let mut shell_backlog: std::collections::VecDeque<Option<ChannelMsg>> =
+        std::collections::VecDeque::new();
+    let prompt_shell = if session.disable_shell_integration {
+        tracing::info!(
+            "[SESSION_START] id={} stage=shell-probe reason=disabled-by-session",
+            session.id
+        );
+        None
+    } else {
+        let mut probe = std::pin::pin!(remote_supports_prompt_setup(&handle, &session.id));
+        loop {
+            tokio::select! {
+                shell = &mut probe => break shell,
+                msg = channel.wait() => {
+                    let closed = msg.is_none();
+                    shell_backlog.push_back(msg);
+                    if closed {
+                        // The shell already ended; let the pump report it.
+                        break probe.await;
+                    }
+                }
+            }
+        }
+    };
+    let prompt_setup_supported = prompt_shell.is_some();
 
     tracing::info!(
         "[SESSION_START] id={} stage=terminal-ready elapsed_ms={}",
@@ -3088,6 +3137,7 @@ async fn run_session(
     let terminal_encoder = crate::terminal::TerminalEncoding::new(&session.encoding);
     let mut trigger_engine = TriggerEngine::new(&session.triggers);
     let mut cwd_tracker = CwdTracker::new(prompt_setup_supported);
+    let mut interrupt_epoch = 0u64;
 
     // --- Main pump ------------------------------------------------------
     loop {
@@ -3218,6 +3268,28 @@ async fn run_session(
                             }
                         }
                         cwd_tracker.input(&bytes);
+                        let is_interrupt = input_contains_interrupt(&bytes);
+                        let bytes = terminal_encoder.encode(&bytes);
+                        if let Err(err) = channel.data(&bytes[..]).await {
+                            let _ = events.send(SessionEvent::Closed(format!("{}: {err}", t("写入失败", "write failed"))));
+                            break;
+                        }
+                        if is_interrupt {
+                            interrupt_epoch = interrupt_epoch.saturating_add(1);
+                            let _ = events.send(SessionEvent::InterruptEpoch(interrupt_epoch));
+                        }
+                    }
+                    Some(SessionCommand::TerminalReply { bytes, epoch }) => {
+                        if !should_forward_terminal_reply(epoch, interrupt_epoch) {
+                            tracing::debug!(
+                                reply_epoch = epoch,
+                                interrupt_epoch,
+                                len = bytes.len(),
+                                "dropping stale terminal reply after Ctrl+C"
+                            );
+                            continue;
+                        }
+                        tracing::debug!("ssh terminal reply len={} bytes", bytes.len());
                         let bytes = terminal_encoder.encode(&bytes);
                         if let Err(err) = channel.data(&bytes[..]).await {
                             let _ = events.send(SessionEvent::Closed(format!("{}: {err}", t("写入失败", "write failed"))));
@@ -3367,7 +3439,14 @@ async fn run_session(
                     }
                 }
             }
-            msg = channel.wait() => {
+            // Shell output read during the probe (#644) comes first. A replayed
+            // message is ready on the first poll, so select! always takes it.
+            msg = async {
+                match shell_backlog.pop_front() {
+                    Some(msg) => msg,
+                    None => channel.wait().await,
+                }
+            } => {
                 match msg {
                     Some(ChannelMsg::Data { data }) => {
                         // Route the two ZMODEM handshakes in opposite directions:

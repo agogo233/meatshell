@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use crate::config::Session;
 use crate::ssh::{GpuSample, ProcInfo, SystemDetails};
 
 use sysinfo::{Disks, Networks, System};
@@ -69,6 +70,10 @@ pub(crate) struct TabStatus {
     /// Consecutive auto-reconnect attempts for this tab (#P3-H). Reset to 0 on
     /// a successful connect; capped by `auto_reconnect_max_attempts`.
     pub(crate) reconnect_attempts: u32,
+    /// Original serial settings, independent of edits to the saved session.
+    pub(crate) serial_session: Option<Arc<Session>>,
+    /// Close was requested, but the worker has not acknowledged port release.
+    pub(crate) serial_stopping: bool,
     /// True for built-in local shell tabs (system:*). Those should show the
     /// local machine's resource panel, not the (empty) remote stats fields.
     pub(crate) is_local: bool,
