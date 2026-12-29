@@ -1328,10 +1328,177 @@ export component TerminalView inherits Rectangle {
                         // hidden ime-input (Slint clears focus on a click that
                         // lands on a non-focusable element), which makes the
                         // cursor vanish and keystrokes stop — recoverable only by
-                        // reopening the tab.  The body-touch-overlay TouchArea
-                        // sits *above* the text and owns this; it restores focus
-                        // on every click and middle-click pastes, matching the
-                        // bottom strip.
+                        // reopening the tab.  This TouchArea sits *below* the text
+                        // (Text never grabs pointer events, so clicks fall through
+                        // to it) and restores focus on every click; middle-click
+                        // also pastes, matching the bottom strip.
+                        body-touch := TouchArea {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            mouse-cursor: text;
+                            pointer-event(ev) => {
+                                if (ev.kind == PointerEventKind.down) {
+                                    // Any button press re-takes keyboard focus.
+                                    ime-input.focus();
+                                    if (ev.button == PointerEventButton.right) {
+                                        if (root.right-click-copy && !ev.modifiers.shift) {
+                                            // Opt-in right-click copy/paste takes precedence over
+                                            // remote mouse reporting (e.g. Vim's default `mouse=a`),
+                                            // so right-click still pastes inside Vim. Shift+right-click
+                                            // opens the context menu as documented in Settings.
+                                            if !root.right-click-copy-selection() {
+                                                root.paste-from-clipboard();
+                                                ime-input.focus();
+                                            }
+                                        } else if (root.mouse-tracked && !ev.modifiers.shift) {
+                                            // Mouse-tracking TUI (Herdr, mc, vim with mouse=a): the right
+                                            // button is the program's, not ours (#603). Shift+right-click
+                                            // still opens our menu, as in xterm.
+                                            root.mouse-forwarded-right = true;
+                                            root.terminal-mouse(0, 2,
+                                                floor(self.mouse-y / root.cell-h),
+                                                floor(self.mouse-x / root.cell-w));
+                                        } else {
+                                            root.ctx-x = self.mouse-x;
+                                            root.ctx-y = self.mouse-y;
+                                            ctx-menu.show();
+                                        }
+                                    } else if (ev.button == PointerEventButton.middle
+                                            && root.mouse-tracked && !ev.modifiers.shift) {
+                                        // Same for the middle button: the program gets it instead of
+                                        // our middle-click paste (#603).
+                                        root.mouse-forwarded-middle = true;
+                                        root.terminal-mouse(0, 1,
+                                            floor(self.mouse-y / root.cell-h),
+                                            floor(self.mouse-x / root.cell-w));
+                                    } else if (ev.button == PointerEventButton.left
+                                            && root.mouse-tracked && !ev.modifiers.shift) {
+                                        root.mouse-press-pending = true;
+                                        root.mouse-press-x = self.mouse-x;
+                                        root.mouse-press-y = self.mouse-y;
+                                    } else if (ev.button == PointerEventButton.left) {
+                                        root.selecting = true;
+                                        root.select-start(
+                                            floor(self.mouse-y / root.cell-h),
+                                            floor(self.mouse-x / root.cell-w),
+                                            ev.modifiers.control,
+                                            ev.modifiers.shift);
+                                    }
+                                } else if (ev.kind == PointerEventKind.up) {
+                                    if (ev.button == PointerEventButton.right && root.mouse-forwarded-right) {
+                                        root.mouse-forwarded-right = false;
+                                        root.terminal-mouse(1, 2,
+                                            floor(self.mouse-y / root.cell-h),
+                                            floor(self.mouse-x / root.cell-w));
+                                    } else if (ev.button == PointerEventButton.middle && root.mouse-forwarded-middle) {
+                                        root.mouse-forwarded-middle = false;
+                                        root.terminal-mouse(1, 1,
+                                            floor(self.mouse-y / root.cell-h),
+                                            floor(self.mouse-x / root.cell-w));
+                                    } else if (root.extra-paste-shortcuts-enabled && ev.button == PointerEventButton.middle) {
+                                        root.paste-from-clipboard();
+                                        ime-input.focus();
+                                    } else if (ev.button == PointerEventButton.left
+                                            && root.mouse-tracked && !ev.modifiers.shift
+                                            && root.mouse-press-pending) {
+                                        root.mouse-press-pending = false;
+                                        root.terminal-mouse(0, 0,
+                                            floor(self.mouse-y / root.cell-h),
+                                            floor(self.mouse-x / root.cell-w));
+                                        root.terminal-mouse(1, 0,
+                                            floor(self.mouse-y / root.cell-h),
+                                            floor(self.mouse-x / root.cell-w));
+                                    } else if (ev.button == PointerEventButton.left
+                                            && root.selecting) {
+                                        root.selecting = false;
+                                        root.autoscroll-dir = 0;
+                                        root.select-end();
+                                    }
+                                }
+                            }
+                            double-clicked => {
+                                if (root.mouse-tracked) {
+                                    // Mouse-tracking TUI: double-click = two forwarded
+                                    // presses, not a local word-select (#terminal-mouse).
+                                } else {
+                                    root.select-word(
+                                        floor(self.mouse-y / root.cell-h),
+                                        floor(self.mouse-x / root.cell-w));
+                                }
+                            }
+                            moved => {
+                                if (root.mouse-press-pending && self.pressed
+                                        && (abs(self.mouse-x - root.mouse-press-x) > 4px
+                                            || abs(self.mouse-y - root.mouse-press-y) > 4px)) {
+                                    root.mouse-press-pending = false;
+                                    root.selecting = true;
+                                    root.select-start(
+                                        floor(root.mouse-press-y / root.cell-h),
+                                        floor(root.mouse-press-x / root.cell-w), false, false);
+                                }
+                                if (root.selecting) {
+                                    // Position of the cursor within the *visible*
+                                    // viewport (body-touch sits on the grid Rectangle
+                                    // at content y=8px; content-y offsets the scroll).
+                                    root.select-update(
+                                        floor(self.mouse-y / root.cell-h),
+                                        floor(self.mouse-x / root.cell-w));
+                                    if (!root.is-alt-screen) {
+                                        // vy = mouse position inside the visible window.
+                                        // Only auto-scroll once the drag actually leaves
+                                        // the top/bottom edge — selecting *within* the
+                                        // visible area must never make the view jump or
+                                        // the selection snap to an edge row (#41). Slint
+                                        // captures the pointer while pressed, so dragging
+                                        // past the edge still scrolls to extend across
+                                        // more than one screen.
+                                        root.vis-y = self.mouse-y + 8px + scroll-clip.view-y;
+                                        if (root.vis-y < 0) {
+                                            root.autoscroll-dir = -1;       // past top → older
+                                        } else if (root.vis-y > scroll-clip.height) {
+                                            root.autoscroll-dir = 1;        // past bottom → newer
+                                        } else {
+                                            root.autoscroll-dir = 0;
+                                        }
+                                    }
+                                } else if (root.mouse-tracked && self.pressed) {
+                                    root.terminal-mouse(2, 0,
+                                        floor(self.mouse-y / root.cell-h),
+                                        floor(self.mouse-x / root.cell-w));
+                                } else if (root.mouse-tracked
+                                        && (root.mouse-forwarded-right || root.mouse-forwarded-middle)) {
+                                    // TouchArea.pressed only follows the left button, so a right /
+                                    // middle drag is tracked by its forwarded flag instead (#603).
+                                    root.terminal-mouse(2, root.mouse-forwarded-middle ? 1 : 2,
+                                        floor(self.mouse-y / root.cell-h),
+                                        floor(self.mouse-x / root.cell-w));
+                                }
+                            }
+                            scroll-event(ev) => {
+                                // Positive delta-y = wheel up.
+                                if (root.is-alt-screen) {
+                                    // Alt-screen app (tmux/less/vim): forward the wheel
+                                    // so the program scrolls instead of nothing (#170).
+                                    root.terminal-wheel(
+                                        ev.delta-y > 0 ? 1 : -1,
+                                        floor(self.mouse-x / root.cell-w),
+                                        floor(self.mouse-y / root.cell-h));
+                                } else {
+                                    // Normal screen: scroll our own scrollback history
+                                    // (~3 lines per notch).
+                                    // Raw pixel delta → fractional lines. The
+                                    // magnitude matters: macOS momentum events
+                                    // decay to sub-pixel steps, and quantizing
+                                    // each to a fixed ±3 lines turned the tail
+                                    // into an exaggerated staircase with a hard
+                                    // stop. Rust accumulates the fractions.
+                                    root.terminal-scroll(ev.delta-y / root.cell-h);
+                                }
+                                accept
+                            }
+                        }
 
                         // Drag-selection highlights (under the text): the
                         // terminal scheme's selection, else an accent tint.
