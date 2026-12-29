@@ -1038,6 +1038,11 @@ export component TerminalView inherits Rectangle {
     // gets its release and a drag reports the button actually held (#603).
     property <bool> mouse-forwarded-right: false;
     property <bool> mouse-forwarded-middle: false;
+    // Delay a tracked left-click until we know whether it is a click or a
+    // drag. This keeps Vim mouse support while allowing normal text selection.
+    property <bool> mouse-press-pending: false;
+    property <length> mouse-press-x: 0px;
+    property <length> mouse-press-y: 0px;
     // Auto-scroll direction while drag-selecting past the visible edge.
     // 0 = none, -1 = above top (scroll to older), +1 = below bottom (newer).
     property <int> autoscroll-dir: 0;
