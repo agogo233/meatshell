@@ -696,12 +696,12 @@ pub(super) fn start(win: &AppWindow, host: &Arc<Mutex<RdpHost>>, tab_id: &str, f
         let tab_id = sink_tab.clone();
         let frame = sink_frame.clone();
         let scheduled = scheduled.clone();
-        if matches!(event, rdp_live::Event::Frame) && scheduled.swap(true, Ordering::SeqCst) {
+        if matches!(event, rdp_live::Event::Frame) && scheduled.swap(true, Ordering::AcqRel) {
             // A repaint is already queued; it will paint the latest frame.
             return;
         }
         let _ = slint::invoke_from_event_loop(move || {
-            scheduled.store(false, Ordering::SeqCst);
+            scheduled.store(false, Ordering::Release);
             let Some(win) = weak.upgrade() else { return };
             if !current_generation(&host, &tab_id, generation) {
                 return;
