@@ -2547,7 +2547,7 @@ pub(super) fn listen_for_config_changes(ctx: &WinCtx, sessions_model: &Rc<VecMod
                     w.set_flat_panels(flat);
                     w.invoke_dock_layout_changed();
                 }
-                w.set_wallpaper_gap_dim(store.borrow().wallpaper_gap_dim());
+                w.set_wallpaper_overlay(store.borrow().wallpaper_overlay());
                 // Language translations are process-global; refresh our flag only.
                 w.set_lang_en(crate::i18n::is_en());
                 // Local shells / WSL profiles / detected agents can change in

@@ -1244,6 +1244,33 @@ export component AppWindow inherits Window {
     callback save-webdav-settings(bool, string, string, string, string, bool);
     callback webdav-upload();
     callback webdav-download();
+    // Backup & restore (#604).
+    in-out property <bool> backup-connections: true;
+    in-out property <bool> backup-credentials: true;
+    in-out property <bool> backup-quick: true;
+    in-out property <bool> backup-prefs: true;
+    in-out property <bool> backup-secrets: false;
+    in-out property <string> backup-passphrase;
+    in-out property <string> backup-passphrase2;
+    in-out property <string> backup-inventory;
+    in-out property <string> backup-status;
+    in-out property <bool> backup-busy;
+    in-out property <bool> restore-loaded;
+    in-out property <bool> restore-locked;
+    in-out property <string> restore-passphrase;
+    in-out property <string> restore-preview;
+    in-out property <int> restore-conflicts;
+    in-out property <bool> restore-overwrite;
+    callback backup-page-opened();
+    callback backup-export-file();
+    callback backup-export-webdav();
+    callback restore-open-file();
+    callback restore-from-webdav();
+    callback restore-unlock();
+    callback restore-apply(bool);
+    callback restore-cancel();
+    // Rust-only: a worker thread finished loading or unlocking a backup.
+    callback backup-worker-done();
     // Passphrase-encrypted portable bundle (#P3-I): file + WebDAV round-trips.
     in-out property <string> portable-passphrase;
     in-out property <string> portable-status;

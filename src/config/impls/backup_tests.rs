@@ -282,7 +282,7 @@ fn locked_backup_restores_everything_but_the_secrets() {
         .find(|s| s.id == "target")
         .unwrap();
     assert!(target.password.is_empty());
-    assert!(!target.proxy.contains("synthetic-proxy-pass"));
+    assert!(!target.proxy.as_str().contains("synthetic-proxy-pass"));
     assert_eq!(store.cache.sessions.len(), 2);
     remove_fixture(&store);
 }

@@ -353,7 +353,6 @@ pub(super) fn sync_proc_theme(main: &AppWindow, proc: &ProcWindow) {
     proc.set_wallpaper_img(main.get_wallpaper_img());
     proc.set_wallpaper_blurred(main.get_wallpaper_blurred());
     proc.set_wallpaper_frost(main.get_wallpaper_frost());
-    proc.set_wallpaper_gap_dim(main.get_wallpaper_gap_dim());
     proc.set_wallpaper_active(main.get_wallpaper_active());
     proc.set_wallpaper_overlay(main.get_wallpaper_overlay());
     proc.set_opaque_popups(main.get_opaque_popups());
@@ -371,7 +370,6 @@ pub(super) fn sync_system_info_theme(main: &AppWindow, sys: &SystemInfoWindow) {
     sys.set_wallpaper_img(main.get_wallpaper_img());
     sys.set_wallpaper_blurred(main.get_wallpaper_blurred());
     sys.set_wallpaper_frost(main.get_wallpaper_frost());
-    sys.set_wallpaper_gap_dim(main.get_wallpaper_gap_dim());
     sys.set_wallpaper_active(main.get_wallpaper_active());
     sys.set_wallpaper_overlay(main.get_wallpaper_overlay());
     sys.set_opaque_popups(main.get_opaque_popups());
@@ -392,7 +390,6 @@ pub(super) fn sync_editor_theme(main: &AppWindow, editor: &EditorWindow) {
     editor.set_wallpaper_img(main.get_wallpaper_img());
     editor.set_wallpaper_blurred(main.get_wallpaper_blurred());
     editor.set_wallpaper_frost(main.get_wallpaper_frost());
-    editor.set_wallpaper_gap_dim(main.get_wallpaper_gap_dim());
     editor.set_wallpaper_active(main.get_wallpaper_active());
     editor.set_wallpaper_overlay(main.get_wallpaper_overlay());
     editor.set_opaque_popups(main.get_opaque_popups());

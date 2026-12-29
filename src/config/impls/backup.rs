@@ -544,6 +544,8 @@ impl ConfigStore {
             cache: plan.merged,
             disk_snapshot: std::cell::RefCell::new(self.disk_snapshot.borrow().clone()),
             key: self.key,
+            lost_secrets: self.lost_secrets,
+            recovered_secrets: self.recovered_secrets,
         };
         for (index, id) in plan.restored_sessions.iter().enumerate() {
             let session = candidate
